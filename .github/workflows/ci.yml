@@ -25,10 +25,19 @@ jobs:
       - name: Setup Rust (rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.85
+          toolchain: 1.88
+          components: rustfmt, clippy
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: |
+          cargo fmt --check
+
+      - name: Clippy
+        run: |
+          cargo clippy --all-targets -- -D warnings
 
       - name: Tests
         run: |

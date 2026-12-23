@@ -25,7 +25,7 @@ jobs:
       - name: Setup Rust (rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.85
+          toolchain: 1.88
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2

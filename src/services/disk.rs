@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
@@ -60,8 +61,6 @@ pub enum ScanMode {
     Full,
 }
 
-// TODO(phase-2): split disk scan stages into helpers
-#[allow(clippy::too_many_lines)]
 pub async fn scan_all(
     tx: async_channel::Sender<DiskEvent>,
     token: CancellationToken,
@@ -69,46 +68,9 @@ pub async fn scan_all(
     scan_id: u64,
 ) {
     let started = Instant::now();
-    let send_progress = |progress: DiskProgress| {
-        let _ = tx.try_send(DiskEvent::Progress(progress));
+    let Some(all_caches) = scan_caches_concurrent(&tx, &token, scan_id, started).await else {
+        return;
     };
-
-    let adapters: Vec<Box<dyn BoxedCacheAdapter>> = vec![
-        Box::new(AptCacheAdapter),
-        Box::new(PipCacheAdapter),
-        Box::new(NpmCacheAdapter),
-        Box::new(CondaCacheAdapter),
-        Box::new(CargoCacheAdapter),
-        Box::new(DockerCacheAdapter),
-    ];
-
-    let adapter_total = u32::try_from(adapters.len()).unwrap_or(u32::MAX);
-    let mut all_caches = Vec::new();
-
-    for (idx, adapter) in adapters.iter().enumerate() {
-        if token.is_cancelled() {
-            return;
-        }
-
-        send_progress(DiskProgress {
-            scan_id,
-            stage: DiskStage::ScanningCaches,
-            current: Some(adapter.name().to_string()),
-            done: u32::try_from(idx).unwrap_or(u32::MAX),
-            total: adapter_total,
-            scanned_files: 0,
-            elapsed_ms: elapsed_ms(&started),
-            eta_ms: None,
-        });
-
-        tracing::info!("scanning cache: {}", adapter.name());
-        let caches = adapter.list_caches_boxed().await;
-        if token.is_cancelled() {
-            return;
-        }
-
-        all_caches.extend(caches);
-    }
 
     let mut roots: Vec<String> = all_caches
         .iter()
@@ -128,204 +90,52 @@ pub async fn scan_all(
     let total_roots =
         u32::try_from(fast_roots.len() + usize::from(include_root_fs)).unwrap_or(u32::MAX);
 
-    let mut folder_usage: HashMap<String, Vec<FolderUsage>> = HashMap::new();
-    let mut roots_done = 0_u32;
-    let mut completed_root_ms_total = 0_u64;
-    let mut completed_root_count = 0_u32;
+    let mut state = RootScanState {
+        scan_id,
+        started,
+        total_roots,
+        roots_done: 0,
+        completed_ms_total: 0,
+        completed_count: 0,
+        folder_usage: HashMap::new(),
+    };
 
     for root in &fast_roots {
-        if token.is_cancelled() {
+        if !analyze_root_into(root, &tx, &token, &mut state).await {
             return;
         }
-
-        tracing::info!("analyzing filesystem root: {}", root);
-        let avg_root_ms = average_ms_per_root(completed_root_ms_total, completed_root_count);
-        let remaining_roots = total_roots.saturating_sub(roots_done);
-        send_progress(DiskProgress {
-            scan_id,
-            stage: DiskStage::AnalyzingRoots,
-            current: Some(root.clone()),
-            done: roots_done,
-            total: total_roots,
-            scanned_files: 0,
-            elapsed_ms: elapsed_ms(&started),
-            eta_ms: avg_root_ms.map(|avg| avg.saturating_mul(u64::from(remaining_roots))),
-        });
-
-        let root_started = Instant::now();
-        let root_for_worker = root.clone();
-        let token_for_worker = token.clone();
-        let tx_for_progress = tx.clone();
-        let scan_id_for_progress = scan_id;
-        let started_for_progress = started;
-        let roots_done_for_progress = roots_done;
-        let total_roots_for_progress = total_roots;
-        let analyzed = tokio::task::spawn_blocking(move || {
-            analyze_tree_entries(&root_for_worker, &token_for_worker, |p| {
-                let eta_ms = avg_root_ms.map(|avg| {
-                    avg.saturating_mul(u64::from(
-                        total_roots_for_progress.saturating_sub(roots_done_for_progress),
-                    ))
-                });
-                let _ = tx_for_progress.try_send(DiskEvent::Progress(DiskProgress {
-                    scan_id: scan_id_for_progress,
-                    stage: DiskStage::AnalyzingRoots,
-                    current: Some(root_for_worker.clone()),
-                    done: roots_done_for_progress,
-                    total: total_roots_for_progress,
-                    scanned_files: p.scanned_files,
-                    elapsed_ms: elapsed_ms(&started_for_progress),
-                    eta_ms,
-                }));
-            })
-        })
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!("disk analyzer worker failed: {e}");
-            HashMap::new()
-        });
-
-        if token.is_cancelled() {
-            return;
-        }
-
-        for (parent, mut children) in analyzed {
-            folder_usage
-                .entry(parent)
-                .or_default()
-                .append(&mut children);
-        }
-
-        completed_root_ms_total = completed_root_ms_total.saturating_add(elapsed_ms(&root_started));
-        completed_root_count = completed_root_count.saturating_add(1);
-        roots_done = roots_done.saturating_add(1);
-
-        send_progress(DiskProgress {
-            scan_id,
-            stage: DiskStage::AnalyzingRoots,
-            current: Some(root.clone()),
-            done: roots_done,
-            total: total_roots,
-            scanned_files: 0,
-            elapsed_ms: elapsed_ms(&started),
-            eta_ms: estimate_eta_ms(
-                completed_root_ms_total,
-                completed_root_count,
-                total_roots,
-                roots_done,
-            ),
-        });
     }
 
-    sort_and_dedup_children(&mut folder_usage);
+    sort_and_dedup_children(&mut state.folder_usage);
 
     let event = DiskSnapshot {
         scan_id,
         is_final: !include_root_fs,
         caches: all_caches.clone(),
         roots: roots.clone(),
-        folder_usage: folder_usage.clone(),
+        folder_usage: state.folder_usage.clone(),
     };
     if tx.send(DiskEvent::Snapshot(event)).await.is_err() {
         return;
     }
 
     if include_root_fs {
-        if token.is_cancelled() {
+        if !analyze_root_into("/", &tx, &token, &mut state).await {
             return;
         }
-
-        tracing::info!("analyzing filesystem root: /");
-        let avg_root_ms = average_ms_per_root(completed_root_ms_total, completed_root_count);
-        let remaining_roots = total_roots.saturating_sub(roots_done);
-        send_progress(DiskProgress {
-            scan_id,
-            stage: DiskStage::AnalyzingRoots,
-            current: Some("/".to_string()),
-            done: roots_done,
-            total: total_roots,
-            scanned_files: 0,
-            elapsed_ms: elapsed_ms(&started),
-            eta_ms: avg_root_ms.map(|avg| avg.saturating_mul(u64::from(remaining_roots))),
-        });
-
-        let root_started = Instant::now();
-        let root_for_worker = "/".to_string();
-        let token_for_worker = token.clone();
-        let tx_for_progress = tx.clone();
-        let scan_id_for_progress = scan_id;
-        let started_for_progress = started;
-        let roots_done_for_progress = roots_done;
-        let total_roots_for_progress = total_roots;
-        let analyzed = tokio::task::spawn_blocking(move || {
-            analyze_tree_entries(&root_for_worker, &token_for_worker, |p| {
-                let eta_ms = avg_root_ms.map(|avg| {
-                    avg.saturating_mul(u64::from(
-                        total_roots_for_progress.saturating_sub(roots_done_for_progress),
-                    ))
-                });
-                let _ = tx_for_progress.try_send(DiskEvent::Progress(DiskProgress {
-                    scan_id: scan_id_for_progress,
-                    stage: DiskStage::AnalyzingRoots,
-                    current: Some(root_for_worker.clone()),
-                    done: roots_done_for_progress,
-                    total: total_roots_for_progress,
-                    scanned_files: p.scanned_files,
-                    elapsed_ms: elapsed_ms(&started_for_progress),
-                    eta_ms,
-                }));
-            })
-        })
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!("disk analyzer worker failed: {e}");
-            HashMap::new()
-        });
-
-        if token.is_cancelled() {
-            return;
-        }
-
-        for (parent, mut children) in analyzed {
-            folder_usage
-                .entry(parent)
-                .or_default()
-                .append(&mut children);
-        }
-
-        sort_and_dedup_children(&mut folder_usage);
-
-        completed_root_ms_total = completed_root_ms_total.saturating_add(elapsed_ms(&root_started));
-        completed_root_count = completed_root_count.saturating_add(1);
-        roots_done = roots_done.saturating_add(1);
-
-        send_progress(DiskProgress {
-            scan_id,
-            stage: DiskStage::AnalyzingRoots,
-            current: Some("/".to_string()),
-            done: roots_done,
-            total: total_roots,
-            scanned_files: 0,
-            elapsed_ms: elapsed_ms(&started),
-            eta_ms: estimate_eta_ms(
-                completed_root_ms_total,
-                completed_root_count,
-                total_roots,
-                roots_done,
-            ),
-        });
+        sort_and_dedup_children(&mut state.folder_usage);
 
         let final_event = DiskSnapshot {
             scan_id,
             is_final: true,
             caches: all_caches,
             roots,
-            folder_usage,
+            folder_usage: state.folder_usage,
         };
         let _ = tx.send(DiskEvent::Snapshot(final_event)).await;
     }
 
-    send_progress(DiskProgress {
+    let _ = tx.try_send(DiskEvent::Progress(DiskProgress {
         scan_id,
         stage: DiskStage::Finished,
         current: None,
@@ -334,7 +144,168 @@ pub async fn scan_all(
         scanned_files: 0,
         elapsed_ms: elapsed_ms(&started),
         eta_ms: Some(0),
+    }));
+}
+
+struct RootScanState {
+    scan_id: u64,
+    started: Instant,
+    total_roots: u32,
+    roots_done: u32,
+    completed_ms_total: u64,
+    completed_count: u32,
+    folder_usage: HashMap<String, Vec<FolderUsage>>,
+}
+
+async fn scan_caches_concurrent(
+    tx: &async_channel::Sender<DiskEvent>,
+    token: &CancellationToken,
+    scan_id: u64,
+    started: Instant,
+) -> Option<Vec<CacheInfo>> {
+    let adapters: Vec<Box<dyn BoxedCacheAdapter>> = vec![
+        Box::new(AptCacheAdapter),
+        Box::new(PipCacheAdapter),
+        Box::new(NpmCacheAdapter),
+        Box::new(CondaCacheAdapter),
+        Box::new(CargoCacheAdapter),
+        Box::new(DockerCacheAdapter),
+    ];
+
+    let total = u32::try_from(adapters.len()).unwrap_or(u32::MAX);
+    let mut tasks = JoinSet::new();
+
+    for adapter in adapters {
+        if token.is_cancelled() {
+            tasks.abort_all();
+            return None;
+        }
+        let name = adapter.name().to_string();
+        tasks.spawn(async move {
+            tracing::info!("scanning cache: {name}");
+            let caches = adapter.list_caches_boxed().await;
+            (name, caches)
+        });
+    }
+
+    let mut all_caches = Vec::new();
+    let mut done = 0_u32;
+
+    while let Some(joined) = tasks.join_next().await {
+        if token.is_cancelled() {
+            tasks.abort_all();
+            return None;
+        }
+        let Ok((name, caches)) = joined else {
+            continue;
+        };
+        done = done.saturating_add(1);
+        all_caches.extend(caches);
+        let _ = tx.try_send(DiskEvent::Progress(DiskProgress {
+            scan_id,
+            stage: DiskStage::ScanningCaches,
+            current: Some(name),
+            done,
+            total,
+            scanned_files: 0,
+            elapsed_ms: elapsed_ms(&started),
+            eta_ms: None,
+        }));
+    }
+
+    Some(all_caches)
+}
+
+async fn analyze_root_into(
+    root: &str,
+    tx: &async_channel::Sender<DiskEvent>,
+    token: &CancellationToken,
+    state: &mut RootScanState,
+) -> bool {
+    if token.is_cancelled() {
+        return false;
+    }
+
+    tracing::info!("analyzing filesystem root: {root}");
+    let avg_root_ms = average_ms_per_root(state.completed_ms_total, state.completed_count);
+    let remaining_roots = state.total_roots.saturating_sub(state.roots_done);
+    let _ = tx.try_send(DiskEvent::Progress(DiskProgress {
+        scan_id: state.scan_id,
+        stage: DiskStage::AnalyzingRoots,
+        current: Some(root.to_string()),
+        done: state.roots_done,
+        total: state.total_roots,
+        scanned_files: 0,
+        elapsed_ms: elapsed_ms(&state.started),
+        eta_ms: avg_root_ms.map(|avg| avg.saturating_mul(u64::from(remaining_roots))),
+    }));
+
+    let root_started = Instant::now();
+    let root_for_worker = root.to_string();
+    let token_for_worker = token.clone();
+    let tx_for_progress = tx.clone();
+    let scan_id = state.scan_id;
+    let started = state.started;
+    let roots_done = state.roots_done;
+    let total_roots = state.total_roots;
+
+    let analyzed = tokio::task::spawn_blocking(move || {
+        analyze_tree_entries(&root_for_worker, &token_for_worker, |p| {
+            let eta_ms = avg_root_ms
+                .map(|avg| avg.saturating_mul(u64::from(total_roots.saturating_sub(roots_done))));
+            let _ = tx_for_progress.try_send(DiskEvent::Progress(DiskProgress {
+                scan_id,
+                stage: DiskStage::AnalyzingRoots,
+                current: Some(root_for_worker.clone()),
+                done: roots_done,
+                total: total_roots,
+                scanned_files: p.scanned_files,
+                elapsed_ms: elapsed_ms(&started),
+                eta_ms,
+            }));
+        })
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!("disk analyzer worker failed: {e}");
+        HashMap::new()
     });
+
+    if token.is_cancelled() {
+        return false;
+    }
+
+    for (parent, mut children) in analyzed {
+        state
+            .folder_usage
+            .entry(parent)
+            .or_default()
+            .append(&mut children);
+    }
+
+    state.completed_ms_total = state
+        .completed_ms_total
+        .saturating_add(elapsed_ms(&root_started));
+    state.completed_count = state.completed_count.saturating_add(1);
+    state.roots_done = state.roots_done.saturating_add(1);
+
+    let _ = tx.try_send(DiskEvent::Progress(DiskProgress {
+        scan_id: state.scan_id,
+        stage: DiskStage::AnalyzingRoots,
+        current: Some(root.to_string()),
+        done: state.roots_done,
+        total: state.total_roots,
+        scanned_files: 0,
+        elapsed_ms: elapsed_ms(&state.started),
+        eta_ms: estimate_eta_ms(
+            state.completed_ms_total,
+            state.completed_count,
+            state.total_roots,
+            state.roots_done,
+        ),
+    }));
+
+    true
 }
 
 pub struct AnalyzeProgress {

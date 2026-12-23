@@ -5,6 +5,7 @@ mod i18n;
 mod models;
 mod runtime;
 mod services;
+mod settings;
 mod subprocess;
 mod ui;
 mod util;

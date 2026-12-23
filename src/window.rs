@@ -3,8 +3,70 @@ use adw::subclass::prelude::*;
 use gtk::glib;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use tokio_util::sync::CancellationToken;
 
 use crate::i18n::{pick, Language};
+use crate::settings::Settings;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PageId {
+    Panorama,
+    DevEnv,
+    Disk,
+    Cleanup,
+    Process,
+}
+
+impl PageId {
+    const ALL: [Self; 5] = [
+        Self::Panorama,
+        Self::DevEnv,
+        Self::Disk,
+        Self::Cleanup,
+        Self::Process,
+    ];
+
+    fn from_index(index: i32) -> Option<Self> {
+        match index {
+            0 => Some(Self::Panorama),
+            1 => Some(Self::DevEnv),
+            2 => Some(Self::Disk),
+            3 => Some(Self::Cleanup),
+            4 => Some(Self::Process),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Panorama => "panorama",
+            Self::DevEnv => "devenv",
+            Self::Disk => "disk",
+            Self::Cleanup => "cleanup",
+            Self::Process => "process",
+        }
+    }
+
+    fn title(self, lang: Language) -> &'static str {
+        match self {
+            Self::Panorama => pick(lang, "软件全景", "Software Panorama"),
+            Self::DevEnv => pick(lang, "开发环境", "Dev Environment"),
+            Self::Disk => pick(lang, "磁盘分析", "Disk Analysis"),
+            Self::Cleanup => pick(lang, "清理助手", "Cleanup Assistant"),
+            Self::Process => pick(lang, "进程管理", "Process Manager"),
+        }
+    }
+
+    fn build_page(self, token: &CancellationToken, lang: Language) -> adw::NavigationPage {
+        match self {
+            Self::Panorama => crate::ui::panorama::build(token, lang),
+            Self::DevEnv => crate::ui::devenv::build(token, lang),
+            Self::Disk => crate::ui::disk::build(token, lang),
+            Self::Cleanup => crate::ui::cleanup::build(token, lang),
+            Self::Process => crate::ui::process_manager::build(token, lang),
+        }
+    }
+}
 
 mod imp {
     use adw::prelude::*;
@@ -63,7 +125,6 @@ impl Window {
         glib::Object::builder().property("application", app).build()
     }
 
-    #[allow(clippy::too_many_lines)]
     fn setup_ui(&self) {
         let imp = self.imp();
 
@@ -71,55 +132,8 @@ impl Window {
         self.set_decorated(true);
         self.set_resizable(true);
 
-        let header_bar = adw::HeaderBar::new();
-        header_bar.set_show_start_title_buttons(true);
-        header_bar.set_show_end_title_buttons(true);
-        header_bar.set_decoration_layout(Some(":minimize,maximize,close"));
-
-        let window_title = gtk::Label::new(None);
-        header_bar.set_title_widget(Some(&window_title));
-
-        let toolbar_view = adw::ToolbarView::new();
-        toolbar_view.add_top_bar(&header_bar);
-
-        imp.sidebar_list
-            .set_selection_mode(gtk::SelectionMode::Single);
-        imp.sidebar_list.add_css_class("navigation-sidebar");
-
-        let nav_rows = vec![
-            gtk::Label::new(None),
-            gtk::Label::new(None),
-            gtk::Label::new(None),
-            gtk::Label::new(None),
-            gtk::Label::new(None),
-        ];
-        for row in &nav_rows {
-            row.set_halign(gtk::Align::Start);
-            row.set_margin_top(8);
-            row.set_margin_bottom(8);
-            row.set_margin_start(12);
-            row.set_margin_end(12);
-            imp.sidebar_list.append(row);
-        }
-
-        let lang_label = gtk::Label::new(None);
-        lang_label.set_halign(gtk::Align::Start);
-
-        let lang_selector = gtk::DropDown::from_strings(&["中文", "English"]);
-        lang_selector.set_hexpand(true);
-
-        let lang_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        lang_box.set_margin_top(12);
-        lang_box.set_margin_bottom(8);
-        lang_box.set_margin_start(12);
-        lang_box.set_margin_end(12);
-        lang_box.append(&lang_label);
-        lang_box.append(&lang_selector);
-
-        let sidebar_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        sidebar_box.set_size_request(150, -1);
-        sidebar_box.append(&lang_box);
-        sidebar_box.append(&imp.sidebar_list);
+        let (toolbar_view, window_title) = build_header_and_toolbar(&imp.main_paned);
+        let (sidebar_box, lang_label, lang_selector, nav_rows) = build_sidebar(&imp.sidebar_list);
 
         imp.main_paned.set_wide_handle(true);
         imp.main_paned.set_position(150);
@@ -130,63 +144,26 @@ impl Window {
         imp.main_paned.set_start_child(Some(&sidebar_box));
         imp.main_paned.set_end_child(Some(&imp.content_stack));
 
-        toolbar_view.set_content(Some(&imp.main_paned));
         self.set_content(Some(&toolbar_view));
 
-        let lang_state = Rc::new(Cell::new(Language::detect_default()));
-        lang_selector.set_selected(lang_state.get().to_index());
+        let settings = Settings::load();
+        let initial_lang = settings.preferred_language();
+        lang_selector.set_selected(initial_lang.to_index());
 
-        let scan_token = Rc::new(RefCell::new(None::<tokio_util::sync::CancellationToken>));
-
-        let ui_refs = WindowUiRefs {
+        let state = Rc::new(WindowState {
             window: self.clone(),
             lang_label,
             window_title,
             sidebar_list: imp.sidebar_list.clone(),
             nav_rows,
             content_stack: imp.content_stack.clone(),
-            scan_token: scan_token.clone(),
-        };
-
-        apply_language(&ui_refs, lang_state.get());
-
-        let stack = imp.content_stack.clone();
-        imp.sidebar_list.connect_row_selected(move |_, row| {
-            if let Some(row) = row {
-                let page_name = match row.index() {
-                    0 => "panorama",
-                    1 => "devenv",
-                    2 => "disk",
-                    3 => "cleanup",
-                    4 => "process",
-                    _ => return,
-                };
-                stack.set_visible_child_name(page_name);
-            }
+            lang: Cell::new(initial_lang),
+            settings: RefCell::new(settings),
+            scan_token: RefCell::new(CancellationToken::new()),
         });
 
-        self.connect_close_request({
-            let scan_token = scan_token.clone();
-            move |_| {
-                if let Some(token) = scan_token.borrow_mut().take() {
-                    token.cancel();
-                }
-                glib::Propagation::Proceed
-            }
-        });
-
-        lang_selector.connect_selected_notify({
-            let lang_state = lang_state.clone();
-
-            move |dropdown| {
-                let lang = Language::from_index(dropdown.selected());
-                if lang_state.get() == lang {
-                    return;
-                }
-                lang_state.set(lang);
-                apply_language(&ui_refs, lang);
-            }
-        });
+        state.reset_for_language(initial_lang);
+        wire_window_signals(self, &state, &lang_selector);
 
         if let Some(first) = imp.sidebar_list.row_at_index(0) {
             imp.sidebar_list.select_row(Some(&first));
@@ -194,69 +171,154 @@ impl Window {
     }
 }
 
-struct WindowUiRefs {
+struct WindowState {
     window: Window,
     lang_label: gtk::Label,
     window_title: gtk::Label,
     sidebar_list: gtk::ListBox,
     nav_rows: Vec<gtk::Label>,
     content_stack: gtk::Stack,
-    scan_token: Rc<RefCell<Option<tokio_util::sync::CancellationToken>>>,
+    lang: Cell<Language>,
+    settings: RefCell<Settings>,
+    scan_token: RefCell<CancellationToken>,
 }
 
-fn apply_language(ui: &WindowUiRefs, lang: Language) {
-    let title = "PackLens";
-    ui.window.set_title(Some(title));
-    ui.window_title.set_label(title);
-    ui.lang_label.set_label(pick(lang, "语言", "Language"));
+impl WindowState {
+    fn reset_for_language(&self, lang: Language) {
+        self.lang.set(lang);
 
-    let nav_titles = match lang {
-        Language::ZhCn => ["软件全景", "开发环境", "磁盘分析", "清理助手", "进程管理"],
-        Language::En => [
-            "Software Panorama",
-            "Dev Environment",
-            "Disk Analysis",
-            "Cleanup Assistant",
-            "Process Manager",
-        ],
-    };
+        let title = "PackLens";
+        self.window.set_title(Some(title));
+        self.window_title.set_label(title);
+        self.lang_label.set_label(pick(lang, "语言", "Language"));
 
-    for (label, title) in ui.nav_rows.iter().zip(nav_titles) {
-        label.set_label(title);
-    }
+        for (label, page_id) in self.nav_rows.iter().zip(PageId::ALL) {
+            label.set_label(page_id.title(lang));
+        }
 
-    if let Some(token) = ui.scan_token.borrow_mut().take() {
-        token.cancel();
-    }
+        // Cancel in-flight scans from previously instantiated pages and clear them
+        // so only the active page (and future visited tabs) will be built lazily.
+        self.scan_token.borrow().cancel();
+        *self.scan_token.borrow_mut() = CancellationToken::new();
 
-    for name in ["panorama", "devenv", "disk", "cleanup", "process"] {
-        if let Some(child) = ui.content_stack.child_by_name(name) {
-            ui.content_stack.remove(&child);
+        for page_id in PageId::ALL {
+            if let Some(child) = self.content_stack.child_by_name(page_id.name()) {
+                self.content_stack.remove(&child);
+            }
+        }
+
+        if let Some(page_id) = self
+            .sidebar_list
+            .selected_row()
+            .and_then(|row| PageId::from_index(row.index()))
+        {
+            self.show_page(page_id);
         }
     }
 
-    let token = tokio_util::sync::CancellationToken::new();
-    let panorama = crate::ui::panorama::build(&token, lang);
-    let devenv = crate::ui::devenv::build(&token, lang);
-    let disk = crate::ui::disk::build(&token, lang);
-    let cleanup = crate::ui::cleanup::build(&token, lang);
-    let process = crate::ui::process_manager::build(&token, lang);
-    ui.content_stack.add_named(&panorama, Some("panorama"));
-    ui.content_stack.add_named(&devenv, Some("devenv"));
-    ui.content_stack.add_named(&disk, Some("disk"));
-    ui.content_stack.add_named(&cleanup, Some("cleanup"));
-    ui.content_stack.add_named(&process, Some("process"));
-    *ui.scan_token.borrow_mut() = Some(token);
-
-    if let Some(selected) = ui.sidebar_list.selected_row() {
-        let page_name = match selected.index() {
-            0 => "panorama",
-            1 => "devenv",
-            2 => "disk",
-            3 => "cleanup",
-            4 => "process",
-            _ => return,
-        };
-        ui.content_stack.set_visible_child_name(page_name);
+    fn show_page(&self, page_id: PageId) {
+        let name = page_id.name();
+        if self.content_stack.child_by_name(name).is_none() {
+            let token = self.scan_token.borrow().clone();
+            let page = page_id.build_page(&token, self.lang.get());
+            self.content_stack.add_named(&page, Some(name));
+        }
+        self.content_stack.set_visible_child_name(name);
     }
+
+    fn cancel_all(&self) {
+        self.scan_token.borrow().cancel();
+    }
+}
+
+fn wire_window_signals(window: &Window, state: &Rc<WindowState>, lang_selector: &gtk::DropDown) {
+    {
+        let state_ref = state.clone();
+        state.sidebar_list.connect_row_selected(move |_, row| {
+            if let Some(page_id) = row.and_then(|r| PageId::from_index(r.index())) {
+                state_ref.show_page(page_id);
+            }
+        });
+    }
+
+    {
+        let state = state.clone();
+        window.connect_close_request(move |_| {
+            state.cancel_all();
+            glib::Propagation::Proceed
+        });
+    }
+
+    {
+        let state = state.clone();
+        lang_selector.connect_selected_notify(move |dropdown| {
+            let lang = Language::from_index(dropdown.selected());
+            if state.lang.get() == lang {
+                return;
+            }
+            {
+                let mut settings = state.settings.borrow_mut();
+                settings.set_language(lang);
+                settings.save();
+            }
+            state.reset_for_language(lang);
+        });
+    }
+}
+
+fn build_header_and_toolbar(main_paned: &gtk::Paned) -> (adw::ToolbarView, gtk::Label) {
+    let header_bar = adw::HeaderBar::new();
+    header_bar.set_show_start_title_buttons(true);
+    header_bar.set_show_end_title_buttons(true);
+    header_bar.set_decoration_layout(Some(":minimize,maximize,close"));
+
+    let window_title = gtk::Label::new(None);
+    header_bar.set_title_widget(Some(&window_title));
+
+    let toolbar_view = adw::ToolbarView::new();
+    toolbar_view.add_top_bar(&header_bar);
+    toolbar_view.set_content(Some(main_paned));
+    (toolbar_view, window_title)
+}
+
+fn build_sidebar(
+    sidebar_list: &gtk::ListBox,
+) -> (gtk::Box, gtk::Label, gtk::DropDown, Vec<gtk::Label>) {
+    sidebar_list.set_selection_mode(gtk::SelectionMode::Single);
+    sidebar_list.add_css_class("navigation-sidebar");
+
+    let nav_rows: Vec<gtk::Label> = PageId::ALL
+        .iter()
+        .map(|_| {
+            let label = gtk::Label::new(None);
+            label.set_halign(gtk::Align::Start);
+            label.set_margin_top(8);
+            label.set_margin_bottom(8);
+            label.set_margin_start(12);
+            label.set_margin_end(12);
+            sidebar_list.append(&label);
+            label
+        })
+        .collect();
+
+    let lang_label = gtk::Label::new(None);
+    lang_label.set_halign(gtk::Align::Start);
+
+    let lang_selector = gtk::DropDown::from_strings(&["中文", "English"]);
+    lang_selector.set_hexpand(true);
+
+    let lang_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    lang_box.set_margin_top(12);
+    lang_box.set_margin_bottom(8);
+    lang_box.set_margin_start(12);
+    lang_box.set_margin_end(12);
+    lang_box.append(&lang_label);
+    lang_box.append(&lang_selector);
+
+    let sidebar_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    sidebar_box.set_size_request(150, -1);
+    sidebar_box.append(&lang_box);
+    sidebar_box.append(sidebar_list);
+
+    (sidebar_box, lang_label, lang_selector, nav_rows)
 }

@@ -28,6 +28,24 @@ impl Language {
             _ => Self::En,
         }
     }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ZhCn => "zh-CN",
+            Self::En => "en",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        let normalized = code.trim().to_ascii_lowercase();
+        if normalized.starts_with("zh") {
+            Some(Self::ZhCn)
+        } else if normalized.starts_with("en") {
+            Some(Self::En)
+        } else {
+            None
+        }
+    }
 }
 
 pub fn pick(lang: Language, zh: &'static str, en: &'static str) -> &'static str {

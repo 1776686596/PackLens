@@ -6,8 +6,6 @@ use crate::i18n::{pick, Language};
 use crate::runtime;
 use crate::services::environment;
 
-// TODO(phase-2): split devenv page rendering helpers
-#[allow(clippy::too_many_lines)]
 pub fn build(token: &tokio_util::sync::CancellationToken, lang: Language) -> adw::NavigationPage {
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
 
@@ -73,83 +71,7 @@ pub fn build(token: &tokio_util::sync::CancellationToken, lang: Language) -> adw
             }
             found_any = true;
 
-            let group = adw::PreferencesGroup::new();
-            group.set_title(&capitalize(&event.language));
-
-            for rt in &event.runtimes {
-                let title_text = glib::markup_escape_text(&format!(
-                    "{} {}",
-                    capitalize(&rt.language),
-                    &rt.version
-                ));
-                let subtitle_text =
-                    glib::markup_escape_text(&format!("{} ({})", &rt.path, &rt.install_method));
-                let row = adw::ActionRow::builder()
-                    .title(title_text)
-                    .subtitle(subtitle_text)
-                    .build();
-                group.add(&row);
-            }
-
-            for vm in &event.version_managers {
-                let versions_str = if vm.managed_versions.is_empty() {
-                    pick(lang, "已安装", "installed").to_string()
-                } else {
-                    vm.managed_versions
-                        .iter()
-                        .map(|v| {
-                            if v.active {
-                                format!("{} {}", v.version, pick(lang, "(当前)", "(active)"))
-                            } else {
-                                v.version.clone()
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                let row = adw::ActionRow::builder()
-                    .title(glib::markup_escape_text(&vm.name))
-                    .subtitle(glib::markup_escape_text(&versions_str))
-                    .build();
-                if !vm.path.is_empty() {
-                    row.set_tooltip_text(Some(&vm.path));
-                }
-                group.add(&row);
-            }
-
-            if !event.global_packages.is_empty() {
-                let mut by_manager: BTreeMap<&str, Vec<&crate::models::GlobalPackageInfo>> =
-                    BTreeMap::new();
-                for pkg in &event.global_packages {
-                    by_manager
-                        .entry(pkg.manager.as_str())
-                        .or_default()
-                        .push(pkg);
-                }
-
-                for (manager, mut pkgs) in by_manager {
-                    pkgs.sort_by(|a, b| a.name.cmp(&b.name));
-
-                    let label = global_packages_label(lang, manager, pkgs.len());
-                    let expander = adw::ExpanderRow::builder().title(&label).build();
-                    for pkg in pkgs {
-                        let subtitle = if pkg.version.is_empty() {
-                            manager.to_string()
-                        } else {
-                            format!("{} {}", manager, pkg.version)
-                        };
-                        let title_text = glib::markup_escape_text(&pkg.name);
-                        let subtitle_text = glib::markup_escape_text(&subtitle);
-                        let child = adw::ActionRow::builder()
-                            .title(title_text)
-                            .subtitle(subtitle_text)
-                            .build();
-                        expander.add_row(&child);
-                    }
-                    group.add(&expander);
-                }
-            }
-
+            let group = build_language_group(&event, lang);
             content_clone.append(&group);
             stack_clone.set_visible_child_name("content");
         }
@@ -163,6 +85,84 @@ pub fn build(token: &tokio_util::sync::CancellationToken, lang: Language) -> adw
         .title(pick(lang, "开发环境", "Dev Environment"))
         .child(&vbox)
         .build()
+}
+
+fn build_language_group(event: &environment::EnvEvent, lang: Language) -> adw::PreferencesGroup {
+    let group = adw::PreferencesGroup::new();
+    group.set_title(&capitalize(&event.language));
+
+    for rt in &event.runtimes {
+        let title_text =
+            glib::markup_escape_text(&format!("{} {}", capitalize(&rt.language), &rt.version));
+        let subtitle_text =
+            glib::markup_escape_text(&format!("{} ({})", &rt.path, &rt.install_method));
+        let row = adw::ActionRow::builder()
+            .title(title_text)
+            .subtitle(subtitle_text)
+            .build();
+        group.add(&row);
+    }
+
+    for vm in &event.version_managers {
+        let versions_str = if vm.managed_versions.is_empty() {
+            pick(lang, "已安装", "installed").to_string()
+        } else {
+            vm.managed_versions
+                .iter()
+                .map(|v| {
+                    if v.active {
+                        format!("{} {}", v.version, pick(lang, "(当前)", "(active)"))
+                    } else {
+                        v.version.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let row = adw::ActionRow::builder()
+            .title(glib::markup_escape_text(&vm.name))
+            .subtitle(glib::markup_escape_text(&versions_str))
+            .build();
+        if !vm.path.is_empty() {
+            row.set_tooltip_text(Some(&vm.path));
+        }
+        group.add(&row);
+    }
+
+    if !event.global_packages.is_empty() {
+        let mut by_manager: BTreeMap<&str, Vec<&crate::models::GlobalPackageInfo>> =
+            BTreeMap::new();
+        for pkg in &event.global_packages {
+            by_manager
+                .entry(pkg.manager.as_str())
+                .or_default()
+                .push(pkg);
+        }
+
+        for (manager, mut pkgs) in by_manager {
+            pkgs.sort_by(|a, b| a.name.cmp(&b.name));
+
+            let label = global_packages_label(lang, manager, pkgs.len());
+            let expander = adw::ExpanderRow::builder().title(&label).build();
+            for pkg in pkgs {
+                let subtitle = if pkg.version.is_empty() {
+                    manager.to_string()
+                } else {
+                    format!("{manager} {}", pkg.version)
+                };
+                let title_text = glib::markup_escape_text(&pkg.name);
+                let subtitle_text = glib::markup_escape_text(&subtitle);
+                let child = adw::ActionRow::builder()
+                    .title(title_text)
+                    .subtitle(subtitle_text)
+                    .build();
+                expander.add_row(&child);
+            }
+            group.add(&expander);
+        }
+    }
+
+    group
 }
 
 fn capitalize(s: &str) -> String {
