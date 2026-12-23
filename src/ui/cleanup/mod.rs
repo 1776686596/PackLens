@@ -35,6 +35,7 @@ struct CleanupPage {
     active_scan_id: Cell<u64>,
     sources_seen: RefCell<HashSet<String>>,
     suggestions: RefCell<Vec<CleanupSuggestion>>,
+    seen_commands: RefCell<HashSet<String>>,
     selection: RefCell<HashSet<String>>,
     pending_run: RefCell<CleanupRunPlan>,
     scan_tx: async_channel::Sender<CleanupEvent>,
@@ -74,6 +75,7 @@ pub fn build(token: &CancellationToken, lang: Language) -> adw::NavigationPage {
         active_scan_id: Cell::new(0),
         sources_seen: RefCell::new(HashSet::new()),
         suggestions: RefCell::new(Vec::new()),
+        seen_commands: RefCell::new(HashSet::new()),
         selection: RefCell::new(HashSet::new()),
         pending_run: RefCell::new(CleanupRunPlan::default()),
         scan_tx: tx,
@@ -113,6 +115,7 @@ impl CleanupPage {
         self.confirm_revealer.set_reveal_child(false);
         *self.pending_run.borrow_mut() = CleanupRunPlan::default();
         self.selection.borrow_mut().clear();
+        self.seen_commands.borrow_mut().clear();
         self.suggestions.borrow_mut().clear();
         self.sources_seen.borrow_mut().clear();
 
@@ -136,36 +139,49 @@ impl CleanupPage {
         }
 
         self.sources_seen.borrow_mut().insert(event.source);
-        self.suggestions.borrow_mut().extend(event.suggestions);
+        let added_any = !event.suggestions.is_empty();
+        if added_any {
+            let mut seen_cmds = self.seen_commands.borrow_mut();
+            let mut selection = self.selection.borrow_mut();
+            for s in &event.suggestions {
+                if seen_cmds.insert(s.command.clone()) && matches!(s.risk_level, RiskLevel::Safe) {
+                    selection.insert(s.command.clone());
+                }
+            }
+            drop(seen_cmds);
+            drop(selection);
+            self.suggestions.borrow_mut().extend(event.suggestions);
+        }
 
         let total = event.total_sources.max(1);
         let seen = self.sources_seen.borrow().len();
-        self.progress_badge.set_label(&match self.lang {
-            Language::ZhCn => format!("扫描中（{seen}/{total}）"),
-            Language::En => format!("Scanning ({seen}/{total})"),
-        });
-
         if seen >= total {
             self.progress_badge
                 .set_label(pick(self.lang, "扫描完成", "Scan finished"));
-            if self.suggestions.borrow().is_empty() {
-                self.stack.set_visible_child_name("empty");
-            } else {
-                self.rebuild_list();
-                self.stack.set_visible_child_name("content");
-            }
+        } else {
+            self.progress_badge.set_label(&match self.lang {
+                Language::ZhCn => format!("扫描中（{seen}/{total}）"),
+                Language::En => format!("Scanning ({seen}/{total})"),
+            });
+        }
+
+        if added_any {
+            self.rebuild_list();
+            self.stack.set_visible_child_name("content");
+        } else if seen >= total && self.suggestions.borrow().is_empty() {
+            self.stack.set_visible_child_name("empty");
         }
     }
 
     fn rebuild_list(self: &Rc<Self>) {
         clear_list_box(&self.list);
-        self.selection.borrow_mut().clear();
 
         let mut suggestions = self.suggestions.borrow().clone();
         suggestions.sort_by(|a, b| b.estimated_bytes.cmp(&a.estimated_bytes));
 
+        let current_selection = self.selection.borrow().clone();
         for s in &suggestions {
-            let default_selected = matches!(s.risk_level, RiskLevel::Safe);
+            let is_selected = current_selection.contains(&s.command);
 
             let title_text = glib::markup_escape_text(&suggestion_title(s, self.lang));
             let subtitle_text = glib::markup_escape_text(&suggestion_subtitle(s, self.lang));
@@ -177,17 +193,13 @@ impl CleanupPage {
 
             let check = gtk::CheckButton::new();
             check.set_valign(gtk::Align::Center);
-            check.set_active(default_selected);
+            check.set_active(is_selected);
             row.add_prefix(&check);
 
             let size_label = gtk::Label::new(Some(&format_size(s.estimated_bytes)));
             size_label.add_css_class("monospace");
             size_label.set_xalign(1.0);
             row.add_suffix(&size_label);
-
-            if default_selected {
-                self.selection.borrow_mut().insert(s.command.clone());
-            }
 
             let command_key = s.command.clone();
             let weak = Rc::downgrade(self);

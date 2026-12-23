@@ -25,6 +25,7 @@ pub(super) struct TreemapCache {
     total_size: u64,
     pub(super) tiles: Vec<TreemapTile>,
     priority_labels: HashSet<String>,
+    base_surface: Option<gtk::cairo::ImageSurface>,
 }
 
 impl TreemapCache {
@@ -44,6 +45,25 @@ impl TreemapCache {
             self.total_size = items.iter().map(|item| item.size).sum();
             self.tiles = build_treemap_tiles(items, f64::from(width), f64::from(height));
             self.priority_labels = priority_label_paths(&self.tiles, 10);
+            self.base_surface = render_base_surface(
+                width,
+                height,
+                &self.tiles,
+                self.total_size,
+                &self.priority_labels,
+            );
+        }
+
+        if let Some(surface) = &self.base_surface {
+            if cr.set_source_surface(surface, 0.0, 0.0).is_ok() {
+                let _ = cr.paint();
+                if let Some(hovered_path) = hovered {
+                    if let Some(tile) = self.tiles.iter().find(|t| t.path == hovered_path) {
+                        draw_single_tile(cr, tile, self.total_size, &self.priority_labels, true);
+                    }
+                }
+                return;
+            }
         }
 
         draw_cached_tiles(
@@ -56,6 +76,32 @@ impl TreemapCache {
             hovered,
         );
     }
+}
+
+fn render_base_surface(
+    width: i32,
+    height: i32,
+    tiles: &[TreemapTile],
+    total_size: u64,
+    label_priority: &HashSet<String>,
+) -> Option<gtk::cairo::ImageSurface> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let surface =
+        gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, width, height).ok()?;
+    let cr = gtk::cairo::Context::new(&surface).ok()?;
+    draw_cached_tiles(
+        &cr,
+        f64::from(width),
+        f64::from(height),
+        tiles,
+        total_size,
+        label_priority,
+        None,
+    );
+    drop(cr);
+    Some(surface)
 }
 
 fn draw_cached_tiles(
@@ -73,35 +119,45 @@ fn draw_cached_tiles(
 
     for tile in tiles {
         let is_hovered = hovered == Some(tile.path.as_str());
-        let (mut r, mut g, mut b) = tile_color(tile, total_size);
-        if is_hovered {
-            (r, g, b) = boost_color(r, g, b, 0.09);
-        }
-
-        let radius = tile.w.min(tile.h).mul_add(0.06, 3.0).clamp(2.0, 10.0);
-
-        if tile.w >= 22.0 && tile.h >= 16.0 {
-            rounded_rect(cr, tile.x + 0.8, tile.y + 0.8, tile.w, tile.h, radius);
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.09);
-            let _ = cr.fill();
-        }
-
-        rounded_rect(cr, tile.x, tile.y, tile.w, tile.h, radius);
-        cr.set_source_rgb(r, g, b);
-        let _ = cr.fill_preserve();
-
-        if is_hovered {
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.95);
-            cr.set_line_width(2.0);
-        } else {
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.30);
-            cr.set_line_width(1.0);
-        }
-        let _ = cr.stroke();
-
-        let force_compact_label = label_priority.contains(&tile.path);
-        draw_tile_label(cr, tile, total_size, force_compact_label);
+        draw_single_tile(cr, tile, total_size, label_priority, is_hovered);
     }
+}
+
+fn draw_single_tile(
+    cr: &gtk::cairo::Context,
+    tile: &TreemapTile,
+    total_size: u64,
+    label_priority: &HashSet<String>,
+    is_hovered: bool,
+) {
+    let (mut r, mut g, mut b) = tile_color(tile, total_size);
+    if is_hovered {
+        (r, g, b) = boost_color(r, g, b, 0.09);
+    }
+
+    let radius = tile.w.min(tile.h).mul_add(0.06, 3.0).clamp(2.0, 10.0);
+
+    if tile.w >= 22.0 && tile.h >= 16.0 {
+        rounded_rect(cr, tile.x + 0.8, tile.y + 0.8, tile.w, tile.h, radius);
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.09);
+        let _ = cr.fill();
+    }
+
+    rounded_rect(cr, tile.x, tile.y, tile.w, tile.h, radius);
+    cr.set_source_rgb(r, g, b);
+    let _ = cr.fill_preserve();
+
+    if is_hovered {
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.95);
+        cr.set_line_width(2.0);
+    } else {
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.30);
+        cr.set_line_width(1.0);
+    }
+    let _ = cr.stroke();
+
+    let force_compact_label = label_priority.contains(&tile.path);
+    draw_tile_label(cr, tile, total_size, force_compact_label);
 }
 
 pub(super) fn point_in_tile(tile: &TreemapTile, x: f64, y: f64) -> bool {

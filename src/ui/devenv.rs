@@ -1,6 +1,8 @@
 use adw::prelude::*;
 use gtk::glib;
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
 
 use crate::i18n::{pick, Language};
 use crate::runtime;
@@ -71,7 +73,7 @@ pub fn build(token: &tokio_util::sync::CancellationToken, lang: Language) -> adw
             }
             found_any = true;
 
-            let group = build_language_group(&event, lang);
+            let group = build_language_group(event, lang);
             content_clone.append(&group);
             stack_clone.set_visible_child_name("content");
         }
@@ -87,7 +89,7 @@ pub fn build(token: &tokio_util::sync::CancellationToken, lang: Language) -> adw
         .build()
 }
 
-fn build_language_group(event: &environment::EnvEvent, lang: Language) -> adw::PreferencesGroup {
+fn build_language_group(event: environment::EnvEvent, lang: Language) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::new();
     group.set_title(&capitalize(&event.language));
 
@@ -130,34 +132,56 @@ fn build_language_group(event: &environment::EnvEvent, lang: Language) -> adw::P
     }
 
     if !event.global_packages.is_empty() {
-        let mut by_manager: BTreeMap<&str, Vec<&crate::models::GlobalPackageInfo>> =
+        let mut by_manager: BTreeMap<String, Vec<crate::models::GlobalPackageInfo>> =
             BTreeMap::new();
-        for pkg in &event.global_packages {
-            by_manager
-                .entry(pkg.manager.as_str())
-                .or_default()
-                .push(pkg);
+        for pkg in event.global_packages {
+            by_manager.entry(pkg.manager.clone()).or_default().push(pkg);
         }
 
         for (manager, mut pkgs) in by_manager {
             pkgs.sort_by(|a, b| a.name.cmp(&b.name));
 
-            let label = global_packages_label(lang, manager, pkgs.len());
+            let label = global_packages_label(lang, &manager, pkgs.len());
             let expander = adw::ExpanderRow::builder().title(&label).build();
-            for pkg in pkgs {
-                let subtitle = if pkg.version.is_empty() {
-                    manager.to_string()
-                } else {
-                    format!("{manager} {}", pkg.version)
+
+            // Lazily populate child rows when first expanded so large global
+            // package lists (e.g. hundreds of pip packages) never block initial render.
+            let pending = Rc::new(RefCell::new(Some(VecDeque::from(pkgs))));
+            expander.connect_expanded_notify(move |exp| {
+                if !exp.is_expanded() {
+                    return;
+                }
+                let Some(queue) = pending.borrow_mut().take() else {
+                    return;
                 };
-                let title_text = glib::markup_escape_text(&pkg.name);
-                let subtitle_text = glib::markup_escape_text(&subtitle);
-                let child = adw::ActionRow::builder()
-                    .title(title_text)
-                    .subtitle(subtitle_text)
-                    .build();
-                expander.add_row(&child);
-            }
+                let queue = Rc::new(RefCell::new(queue));
+                let exp_weak = exp.downgrade();
+                let manager = manager.clone();
+                glib::idle_add_local(move || {
+                    const CHUNK_SIZE: usize = 30;
+                    let Some(exp) = exp_weak.upgrade() else {
+                        return glib::ControlFlow::Break;
+                    };
+                    let mut q = queue.borrow_mut();
+                    for _ in 0..CHUNK_SIZE {
+                        let Some(pkg) = q.pop_front() else {
+                            return glib::ControlFlow::Break;
+                        };
+                        let subtitle = if pkg.version.is_empty() {
+                            manager.clone()
+                        } else {
+                            format!("{manager} {}", pkg.version)
+                        };
+                        let child = adw::ActionRow::builder()
+                            .title(glib::markup_escape_text(&pkg.name))
+                            .subtitle(glib::markup_escape_text(&subtitle))
+                            .build();
+                        exp.add_row(&child);
+                    }
+                    glib::ControlFlow::Continue
+                });
+            });
+
             group.add(&expander);
         }
     }

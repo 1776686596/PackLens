@@ -18,7 +18,7 @@ use crate::services::process_manager::{
 };
 use crate::util::format_size;
 
-use list::{create_process_list_box, render_process_list};
+use list::{install_process_list_view, render_process_list};
 use overview::{
     boost_button_sensitive, build_metric_card, confirm_text, ensure_process_style,
     scope_toggle_label, update_overview_cards, MetricCard,
@@ -40,7 +40,7 @@ struct HeroWidgets {
 struct ContentWidgets {
     stack: gtk::Stack,
     scrolled: gtk::ScrolledWindow,
-    list: gtk::ListBox,
+    list_store: gtk::gio::ListStore,
     summary_label: gtk::Label,
     term_btn: gtk::Button,
     kill_btn: gtk::Button,
@@ -60,7 +60,7 @@ pub(super) struct ProcessPage {
     progress_badge: gtk::Label,
     stack: gtk::Stack,
     pub(super) scrolled: gtk::ScrolledWindow,
-    pub(super) list_holder: RefCell<gtk::ListBox>,
+    pub(super) list_store: gtk::gio::ListStore,
     summary_label: gtk::Label,
     term_btn: gtk::Button,
     kill_btn: gtk::Button,
@@ -74,7 +74,6 @@ pub(super) struct ProcessPage {
     pub(super) show_all: Cell<bool>,
     pending_signal: Cell<TerminateSignal>,
     pending_targets: RefCell<Vec<ProcessIdentity>>,
-    pub(super) render_seq: Cell<u64>,
     scan_in_progress: Cell<bool>,
     terminate_in_progress: Cell<bool>,
     scan_tx: async_channel::Sender<ProcessScanEvent>,
@@ -117,7 +116,7 @@ pub fn build(token: &CancellationToken, lang: Language) -> adw::NavigationPage {
         progress_badge: hero.progress_badge,
         stack: content.stack,
         scrolled: content.scrolled,
-        list_holder: RefCell::new(content.list),
+        list_store: content.list_store,
         summary_label: content.summary_label,
         term_btn: content.term_btn,
         kill_btn: content.kill_btn,
@@ -131,7 +130,6 @@ pub fn build(token: &CancellationToken, lang: Language) -> adw::NavigationPage {
         show_all: Cell::new(false),
         pending_signal: Cell::new(TerminateSignal::Term),
         pending_targets: RefCell::new(Vec::new()),
-        render_seq: Cell::new(1),
         scan_in_progress: Cell::new(false),
         terminate_in_progress: Cell::new(false),
         scan_tx: tx,
@@ -139,6 +137,7 @@ pub fn build(token: &CancellationToken, lang: Language) -> adw::NavigationPage {
         lang,
     });
 
+    install_process_list_view(&page);
     wire_actions(&page, &confirm_cancel_btn, &confirm_ok_btn);
     start_periodic_timers(&page, token);
     page.start_scan();
@@ -200,9 +199,7 @@ impl ProcessPage {
     }
 
     fn rebuild_list(self: &Rc<Self>) {
-        let seq = self.render_seq.get().saturating_add(1);
-        self.render_seq.set(seq);
-        render_process_list(self, seq);
+        render_process_list(self);
     }
 
     fn start_scan(self: &Rc<Self>) {
@@ -594,7 +591,9 @@ fn start_periodic_timers(page: &Rc<ProcessPage>, token: &CancellationToken) {
             let Some(p) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if !p.vbox.is_visible() {
+            // Use `is_mapped()` (not `is_visible()`), because `gtk::Stack` leaves
+            // inactive pages `visible = true` while unmapping them.
+            if !p.vbox.is_mapped() {
                 return glib::ControlFlow::Continue;
             }
             *p.memory.borrow_mut() = process_manager::read_memory_snapshot();
@@ -613,7 +612,7 @@ fn start_periodic_timers(page: &Rc<ProcessPage>, token: &CancellationToken) {
             let Some(p) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if !p.vbox.is_visible()
+            if !p.vbox.is_mapped()
                 || p.search_entry.has_focus()
                 || p.scrolled.vadjustment().value() > 1.0
             {
@@ -781,11 +780,10 @@ fn build_content_stack(lang: Language) -> ContentWidgets {
     list_title.add_css_class("caption");
     content_box.append(&list_title);
 
-    let list = create_process_list_box();
+    let list_store = gtk::gio::ListStore::new::<glib::BoxedAnyObject>();
     let scrolled = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vexpand(true)
-        .child(&list)
         .build();
     content_box.append(&scrolled);
 
@@ -817,7 +815,7 @@ fn build_content_stack(lang: Language) -> ContentWidgets {
     ContentWidgets {
         stack,
         scrolled,
-        list,
+        list_store,
         summary_label,
         term_btn,
         kill_btn,

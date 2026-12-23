@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use tokio::task::JoinSet;
 
 use crate::adapters::java_env::JavaEnvAdapter;
@@ -41,24 +42,39 @@ async fn scan_with_adapters(
             return;
         }
         let child_token = token.clone();
+        let adapter: Arc<dyn BoxedEnvironmentAdapter> = Arc::from(adapter);
         tasks.spawn(async move {
             let language = adapter.name().to_string();
             tracing::info!("scanning env: {language}");
 
-            let runtimes = adapter.detect_runtimes_boxed().await;
-            if child_token.is_cancelled() {
-                return None;
-            }
+            let rt_adapter = Arc::clone(&adapter);
+            let rt_task = tokio::spawn(async move { rt_adapter.detect_runtimes_boxed().await });
+            let vm_adapter = Arc::clone(&adapter);
+            let vm_task =
+                tokio::spawn(async move { vm_adapter.detect_version_managers_boxed().await });
+            let pkg_adapter = Arc::clone(&adapter);
+            let pkg_task =
+                tokio::spawn(async move { pkg_adapter.list_global_packages_boxed().await });
 
-            let version_managers = adapter.detect_version_managers_boxed().await;
-            if child_token.is_cancelled() {
-                return None;
-            }
+            let rt_abort = rt_task.abort_handle();
+            let vm_abort = vm_task.abort_handle();
+            let pkg_abort = pkg_task.abort_handle();
 
-            let global_packages = adapter.list_global_packages_boxed().await;
-            if child_token.is_cancelled() {
+            let fut = async {
+                let runtimes = rt_task.await.unwrap_or_default();
+                let version_managers = vm_task.await.unwrap_or_default();
+                let global_packages = pkg_task.await.unwrap_or_default();
+                (runtimes, version_managers, global_packages)
+            };
+
+            let Some((runtimes, version_managers, global_packages)) =
+                child_token.run_until_cancelled(fut).await
+            else {
+                rt_abort.abort();
+                vm_abort.abort();
+                pkg_abort.abort();
                 return None;
-            }
+            };
 
             Some(EnvEvent {
                 language,

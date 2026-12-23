@@ -7,10 +7,12 @@ use crate::adapters::cache::pip_cache::PipCacheAdapter;
 use crate::adapters::BoxedCacheAdapter;
 use crate::models::CacheInfo;
 use crate::util::{display_name, elapsed_ms, normalize_path};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -114,13 +116,18 @@ pub async fn scan_all(
             return;
         }
         let is_last_fast = idx + 1 == fast_roots.len();
-        sort_and_dedup_children(&mut state.folder_usage);
+        let is_final = is_last_fast && !include_root_fs;
+        let folder_usage = if is_final {
+            std::mem::take(&mut state.folder_usage)
+        } else {
+            state.folder_usage.clone()
+        };
         let event = DiskSnapshot {
             scan_id,
-            is_final: is_last_fast && !include_root_fs,
+            is_final,
             caches: all_caches.clone(),
             roots: roots.clone(),
-            folder_usage: state.folder_usage.clone(),
+            folder_usage,
         };
         if tx.send(DiskEvent::Snapshot(event)).await.is_err() {
             return;
@@ -144,7 +151,6 @@ pub async fn scan_all(
         if !analyze_root_into("/", &tx, &token, &mut state).await {
             return;
         }
-        sort_and_dedup_children(&mut state.folder_usage);
 
         let final_event = DiskSnapshot {
             scan_id,
@@ -297,11 +303,14 @@ async fn analyze_root_into(
     }
 
     for (parent, mut children) in analyzed {
-        state
-            .folder_usage
-            .entry(parent)
-            .or_default()
-            .append(&mut children);
+        let entry = state.folder_usage.entry(parent).or_default();
+        if entry.is_empty() {
+            sort_and_dedup_vec(&mut children);
+            *entry = children;
+        } else {
+            entry.append(&mut children);
+            sort_and_dedup_vec(entry);
+        }
     }
 
     state.completed_ms_total = state
@@ -333,6 +342,18 @@ pub struct AnalyzeProgress {
     pub scanned_files: u64,
 }
 
+struct WorkQueue {
+    pending: VecDeque<PathBuf>,
+    active_workers: usize,
+    finished: bool,
+}
+
+struct DirScanChunk {
+    dir_path: PathBuf,
+    direct_bytes: u64,
+    files: Vec<FolderUsage>,
+}
+
 pub fn analyze_tree_entries(
     root: &str,
     token: &CancellationToken,
@@ -348,26 +369,221 @@ pub fn analyze_tree_entries(
         return HashMap::new();
     }
 
-    let mut direct_dir_sizes: HashMap<PathBuf, u64> = HashMap::new();
-    let mut files_by_parent: HashMap<PathBuf, Vec<FolderUsage>> = HashMap::new();
+    let worker_count = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .clamp(2, 8);
+
+    let queue = Mutex::new(WorkQueue {
+        pending: VecDeque::from([root_path.clone()]),
+        active_workers: 0,
+        finished: false,
+    });
+    let cvar = Condvar::new();
+    let scanned_files = AtomicU64::new(0);
+    let idle_workers = AtomicUsize::new(0);
+
+    let worker_results = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let root_ref = root.as_str();
+            let queue_ref = &queue;
+            let cvar_ref = &cvar;
+            let scanned_ref = &scanned_files;
+            let idle_ref = &idle_workers;
+            handles.push(scope.spawn(move || {
+                scan_worker_loop(root_ref, token, queue_ref, cvar_ref, scanned_ref, idle_ref)
+            }));
+        }
+
+        // Report progress from the calling thread so `on_progress` needs no `Send`
+        // and workers never contend on a progress mutex.
+        let mut last_emit = Instant::now();
+        loop {
+            let guard = queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.finished || token.is_cancelled() {
+                break;
+            }
+            let (guard, _) = cvar
+                .wait_timeout(guard, Duration::from_millis(200))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let is_finished = guard.finished;
+            drop(guard);
+
+            if last_emit.elapsed() >= Duration::from_millis(450) {
+                on_progress(AnalyzeProgress {
+                    scanned_files: scanned_files.load(Ordering::Relaxed),
+                });
+                last_emit = Instant::now();
+            }
+            if is_finished {
+                break;
+            }
+        }
+
+        let mut all_chunks = Vec::new();
+        for handle in handles {
+            if let Ok(chunks) = handle.join() {
+                all_chunks.push(chunks);
+            }
+        }
+        all_chunks
+    });
+
+    on_progress(AnalyzeProgress {
+        scanned_files: scanned_files.load(Ordering::Relaxed),
+    });
+
+    if token.is_cancelled() {
+        return HashMap::new();
+    }
+
+    let total_dirs: usize = worker_results.iter().map(Vec::len).sum();
+    let mut direct_dir_sizes: HashMap<PathBuf, u64> = HashMap::with_capacity(total_dirs + 1);
+    let mut files_by_parent: HashMap<PathBuf, Vec<FolderUsage>> =
+        HashMap::with_capacity(total_dirs);
     direct_dir_sizes.insert(root_path.clone(), 0);
 
-    let mut scanned_files = 0_u64;
-    let mut last_emit = Instant::now();
+    for chunks in worker_results {
+        for chunk in chunks {
+            direct_dir_sizes.insert(chunk.dir_path.clone(), chunk.direct_bytes);
+            if !chunk.files.is_empty() {
+                files_by_parent.insert(chunk.dir_path, chunk.files);
+            }
+        }
+    }
 
-    let walker = walkdir::WalkDir::new(&root_path)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| !should_skip_path(&root, entry.path()));
+    let total_dir_sizes = rollup_directory_sizes(&root_path, direct_dir_sizes);
+    assemble_children_map(&root, &root_path, total_dir_sizes, files_by_parent)
+}
 
-    for entry in walker.filter_map(Result::ok) {
+fn scan_worker_loop(
+    scan_root: &str,
+    token: &CancellationToken,
+    queue: &Mutex<WorkQueue>,
+    cvar: &Condvar,
+    scanned_files: &AtomicU64,
+    idle_workers: &AtomicUsize,
+) -> Vec<DirScanChunk> {
+    let mut local_stack: Vec<PathBuf> = Vec::new();
+    let mut local_results: Vec<DirScanChunk> = Vec::new();
+    let mut is_active = false;
+
+    loop {
+        if token.is_cancelled() {
+            let mut q = queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if is_active {
+                q.active_workers = q.active_workers.saturating_sub(1);
+            }
+            q.finished = true;
+            cvar.notify_all();
+            return local_results;
+        }
+
+        let dir_path = if let Some(next) = local_stack.pop() {
+            next
+        } else {
+            let mut q = queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if is_active {
+                q.active_workers = q.active_workers.saturating_sub(1);
+            }
+            loop {
+                if token.is_cancelled() || q.finished {
+                    q.finished = true;
+                    cvar.notify_all();
+                    return local_results;
+                }
+                if let Some(next) = q.pending.pop_front() {
+                    q.active_workers += 1;
+                    is_active = true;
+                    break next;
+                }
+                if q.active_workers == 0 {
+                    q.finished = true;
+                    cvar.notify_all();
+                    return local_results;
+                }
+                idle_workers.fetch_add(1, Ordering::Relaxed);
+                q = cvar
+                    .wait(q)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                idle_workers.fetch_sub(1, Ordering::Relaxed);
+            }
+        };
+
+        let (direct_bytes, files, mut subdirs, file_count) =
+            scan_single_directory(scan_root, &dir_path, token);
+
+        if file_count > 0 {
+            scanned_files.fetch_add(file_count, Ordering::Relaxed);
+        }
+        local_results.push(DirScanChunk {
+            dir_path,
+            direct_bytes,
+            files,
+        });
+
+        if subdirs.is_empty() {
+            continue;
+        }
+
+        if idle_workers.load(Ordering::Relaxed) > 0
+            && (!local_stack.is_empty() || subdirs.len() > 1)
+        {
+            let keep_local = if local_stack.is_empty() {
+                subdirs.pop()
+            } else {
+                None
+            };
+            {
+                let mut q = queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                q.pending.extend(subdirs);
+                cvar.notify_all();
+            }
+            if let Some(kept) = keep_local {
+                local_stack.push(kept);
+            }
+        } else {
+            local_stack.extend(subdirs);
+        }
+    }
+}
+
+fn scan_single_directory(
+    scan_root: &str,
+    dir_path: &Path,
+    token: &CancellationToken,
+) -> (u64, Vec<FolderUsage>, Vec<PathBuf>, u64) {
+    let Ok(read_dir) = std::fs::read_dir(dir_path) else {
+        return (0, Vec::new(), Vec::new(), 0);
+    };
+
+    let dir_prefix = normalize_path(dir_path.to_string_lossy().as_ref());
+    let mut direct_bytes = 0_u64;
+    let mut files = Vec::new();
+    let mut subdirs = Vec::new();
+    let mut file_count = 0_u64;
+
+    for entry in read_dir.filter_map(Result::ok) {
         if token.is_cancelled() {
             break;
         }
 
-        let file_type = entry.file_type();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         if file_type.is_dir() {
-            direct_dir_sizes.entry(entry.into_path()).or_insert(0);
+            let child_path = entry.path();
+            if !should_skip_path(scan_root, &child_path) {
+                subdirs.push(child_path);
+            }
             continue;
         }
         if !file_type.is_file() {
@@ -377,38 +593,25 @@ pub fn analyze_tree_entries(
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
-
         let size = file_disk_usage_bytes(&metadata);
-        scanned_files = scanned_files.saturating_add(1);
+        direct_bytes = direct_bytes.saturating_add(size);
+        file_count = file_count.saturating_add(1);
 
-        let path = entry.into_path();
-        let parent = path
-            .parent()
-            .map_or_else(|| root_path.clone(), Path::to_path_buf);
-        let file_path = normalize_path(path.to_string_lossy().as_ref());
-        files_by_parent
-            .entry(parent.clone())
-            .or_default()
-            .push(FolderUsage {
-                name: display_name(&file_path),
-                path: file_path,
-                size,
-                is_dir: false,
-            });
-
-        let current = direct_dir_sizes.entry(parent).or_insert(0);
-        *current = current.saturating_add(size);
-
-        if last_emit.elapsed() >= Duration::from_millis(450) {
-            on_progress(AnalyzeProgress { scanned_files });
-            last_emit = Instant::now();
-        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let full_path = if dir_prefix == "/" {
+            format!("/{name}")
+        } else {
+            format!("{dir_prefix}/{name}")
+        };
+        files.push(FolderUsage {
+            name,
+            path: full_path,
+            size,
+            is_dir: false,
+        });
     }
 
-    on_progress(AnalyzeProgress { scanned_files });
-
-    let total_dir_sizes = rollup_directory_sizes(&root_path, direct_dir_sizes);
-    assemble_children_map(&root, &root_path, total_dir_sizes, files_by_parent)
+    (direct_bytes, files, subdirs, file_count)
 }
 
 fn rollup_directory_sizes(
@@ -573,16 +776,14 @@ fn should_skip_path(scan_root: &str, path: &Path) -> bool {
         .any(|prefix| raw == *prefix || raw.starts_with(&format!("{prefix}/")))
 }
 
-fn sort_and_dedup_children(folder_usage: &mut HashMap<String, Vec<FolderUsage>>) {
-    for children in folder_usage.values_mut() {
-        children.sort_by(|a, b| {
-            b.size
-                .cmp(&a.size)
-                .then_with(|| b.is_dir.cmp(&a.is_dir))
-                .then_with(|| a.path.cmp(&b.path))
-        });
-        children.dedup_by(|a, b| a.path == b.path && a.is_dir == b.is_dir);
-    }
+fn sort_and_dedup_vec(children: &mut Vec<FolderUsage>) {
+    children.sort_by(|a, b| {
+        b.size
+            .cmp(&a.size)
+            .then_with(|| b.is_dir.cmp(&a.is_dir))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    children.dedup_by(|a, b| a.path == b.path && a.is_dir == b.is_dir);
 }
 
 #[cfg(test)]
@@ -613,5 +814,35 @@ mod tests {
         assert_eq!(rolled.get(Path::new("/home/u/a/b")), Some(&100));
         assert_eq!(rolled.get(Path::new("/home/u/a")), Some(&150));
         assert_eq!(rolled.get(Path::new("/home/u")), Some(&160));
+    }
+
+    #[test]
+    fn analyze_tree_entries_parallel_aggregates_nested_dirs() {
+        let tmp = std::env::temp_dir().join(format!("packlens-disk-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("sub_a/deep")).expect("create dirs");
+        std::fs::create_dir_all(tmp.join("sub_b")).expect("create dirs");
+        std::fs::write(tmp.join("root.bin"), vec![1_u8; 4096]).expect("write root file");
+        std::fs::write(tmp.join("sub_a/deep/leaf.bin"), vec![2_u8; 8192]).expect("write leaf");
+        std::fs::write(tmp.join("sub_b/other.bin"), vec![3_u8; 2048]).expect("write other");
+
+        let token = CancellationToken::new();
+        let root_str = normalize_path(tmp.to_string_lossy().as_ref());
+        let mut last_count = 0_u64;
+        let map = analyze_tree_entries(&root_str, &token, |p| last_count = p.scanned_files);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(last_count, 3);
+        let root_children = map.get(&root_str).expect("root children");
+        assert!(root_children
+            .iter()
+            .any(|c| !c.is_dir && c.name == "root.bin" && c.size > 0));
+        assert!(root_children
+            .iter()
+            .any(|c| c.is_dir && c.name == "sub_a" && c.size > 0));
+        assert!(root_children
+            .iter()
+            .any(|c| c.is_dir && c.name == "sub_b" && c.size > 0));
     }
 }

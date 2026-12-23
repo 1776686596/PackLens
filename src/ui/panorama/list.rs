@@ -12,6 +12,7 @@ use crate::services::discovery;
 
 pub(super) struct IndexedPackage {
     pub(super) pkg: Package,
+    subtitle: String,
     search_key: String,
     is_system: bool,
 }
@@ -19,6 +20,11 @@ pub(super) struct IndexedPackage {
 impl IndexedPackage {
     fn from_package(pkg: Package) -> Self {
         let is_system = pkg.install_method == "apt" && pkg.desktop_file.is_none();
+        let subtitle = if pkg.version.is_empty() {
+            pkg.source.clone()
+        } else {
+            format!("{} · {}", pkg.source, pkg.version)
+        };
         let search_key = format!(
             "{}\n{}\n{}",
             pkg.name.to_lowercase(),
@@ -27,10 +33,18 @@ impl IndexedPackage {
         );
         Self {
             pkg,
+            subtitle,
             search_key,
             is_system,
         }
     }
+}
+
+struct PkgRowWidgets {
+    root: gtk::Box,
+    icon: gtk::Image,
+    title: gtk::Label,
+    subtitle: gtk::Label,
 }
 
 pub(super) struct PackageListView {
@@ -53,6 +67,7 @@ pub(super) fn build_package_list(
 
     let filter = build_package_filter(&query_state, &show_system_state);
     let filter_model = gtk::FilterListModel::new(Some(list_store.clone()), Some(filter.clone()));
+    filter_model.set_incremental(true);
     let selection = gtk::SingleSelection::new(Some(filter_model));
     selection.set_autoselect(false);
     selection.set_can_unselect(true);
@@ -117,33 +132,74 @@ fn build_row_factory() -> gtk::SignalListItemFactory {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
             return;
         };
-        let row = adw::ActionRow::new();
-        // ActionRow 是 GtkListBoxRow，嵌在 GtkListView 中会触发 grab_focus 相关警告；
-        // 这里禁用自身可聚焦，交由 ListView 处理焦点与选择。
-        row.set_focusable(false);
-        item.set_child(Some(&row));
+
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        root.add_css_class("pkg-list-row");
+
+        let icon = gtk::Image::new();
+        icon.set_pixel_size(24);
+        icon.set_valign(gtk::Align::Center);
+        icon.set_visible(false);
+
+        let text_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        text_box.set_hexpand(true);
+        text_box.set_valign(gtk::Align::Center);
+
+        let title = gtk::Label::new(None);
+        title.set_halign(gtk::Align::Start);
+        title.set_xalign(0.0);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        title.add_css_class("pkg-list-title");
+
+        let subtitle = gtk::Label::new(None);
+        subtitle.set_halign(gtk::Align::Start);
+        subtitle.set_xalign(0.0);
+        subtitle.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        subtitle.add_css_class("caption");
+        subtitle.add_css_class("dim-label");
+
+        text_box.append(&title);
+        text_box.append(&subtitle);
+        root.append(&icon);
+        root.append(&text_box);
+
+        item.set_child(Some(&root));
+        unsafe {
+            item.set_data(
+                "pkg-row-widgets",
+                PkgRowWidgets {
+                    root,
+                    icon,
+                    title,
+                    subtitle,
+                },
+            );
+        }
     });
     factory.connect_bind(|_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
             return;
         };
-        let Some(row) = item.child().and_downcast::<adw::ActionRow>() else {
-            return;
-        };
         let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
             return;
         };
+        let widgets = unsafe { item.data::<PkgRowWidgets>("pkg-row-widgets") };
+        let Some(widgets_ptr) = widgets else {
+            return;
+        };
+        let widgets = unsafe { widgets_ptr.as_ref() };
+
         let indexed: std::cell::Ref<IndexedPackage> = obj.borrow();
         let pkg = &indexed.pkg;
-        row.set_title(&glib::markup_escape_text(&pkg.name));
-        let subtitle = if pkg.version.is_empty() {
-            pkg.source.clone()
+        widgets.title.set_text(&pkg.name);
+        widgets.subtitle.set_text(&indexed.subtitle);
+        if let Some(icon_name) = pkg.icon_name.as_deref().filter(|s| !s.is_empty()) {
+            widgets.icon.set_icon_name(Some(icon_name));
+            widgets.icon.set_visible(true);
         } else {
-            format!("{} · {}", pkg.source, pkg.version)
-        };
-        row.set_subtitle(&glib::markup_escape_text(&subtitle));
-        #[allow(deprecated)]
-        row.set_icon_name(pkg.icon_name.as_deref());
+            widgets.icon.set_visible(false);
+        }
+        let _ = &widgets.root;
     });
     factory
 }

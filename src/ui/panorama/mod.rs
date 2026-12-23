@@ -72,6 +72,14 @@ const PANORAMA_PAGE_CSS: &str = r"
 .size-mode-dropdown {
   min-width: 172px;
 }
+
+.pkg-list-row {
+  padding: 8px 12px;
+}
+
+.pkg-list-title {
+  font-weight: 500;
+}
 ";
 
 pub fn build(token: &CancellationToken, lang: Language) -> adw::NavigationPage {

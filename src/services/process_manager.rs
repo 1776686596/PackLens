@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use freedesktop_desktop_entry::DesktopEntry;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use walkdir::WalkDir;
 
 use crate::util::{extract_exec_path, resolve_in_path};
@@ -384,6 +384,15 @@ fn parse_meminfo(contents: &str) -> MemorySnapshot {
     snapshot
 }
 
+#[derive(Clone)]
+struct CachedProcMeta {
+    cmdline: Option<String>,
+    icon_name: Option<String>,
+}
+
+static PROCESS_STATIC_CACHE: LazyLock<Mutex<HashMap<(u32, u64), CachedProcMeta>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 fn scan_processes(token: &tokio_util::sync::CancellationToken) -> Vec<ProcessInfo> {
     let mut processes = Vec::new();
     let Ok(entries) = fs::read_dir("/proc") else {
@@ -392,6 +401,13 @@ fn scan_processes(token: &tokio_util::sync::CancellationToken) -> Vec<ProcessInf
 
     let current_uid = current_uid();
     let mut desktop_icon_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut seen_keys: HashSet<(u32, u64)> = HashSet::new();
+    let prev_cache: HashMap<(u32, u64), CachedProcMeta> = PROCESS_STATIC_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let mut next_cache: HashMap<(u32, u64), CachedProcMeta> =
+        HashMap::with_capacity(prev_cache.len().max(128));
 
     for entry in entries.filter_map(Result::ok) {
         if token.is_cancelled() {
@@ -414,20 +430,53 @@ fn scan_processes(token: &tokio_util::sync::CancellationToken) -> Vec<ProcessInf
             continue;
         };
 
-        let cmdline = read_cmdline(pid)
-            .ok()
-            .and_then(|raw| normalize_cmdline(&raw));
-        let exe = read_exe_path(pid);
         let start_time_ticks = read_process_start_time(pid);
-        let icon_name = resolve_process_icon_name(
-            pid,
-            status.uid,
-            current_uid,
-            exe.as_deref(),
-            cmdline.as_deref(),
-            &status.name,
-            &mut desktop_icon_cache,
-        );
+        let cache_key = start_time_ticks.map(|ticks| (pid, ticks));
+
+        let (cmdline, icon_name) = if let Some(key) = cache_key {
+            seen_keys.insert(key);
+            if let Some(cached) = prev_cache.get(&key) {
+                next_cache.insert(key, cached.clone());
+                (cached.cmdline.clone(), cached.icon_name.clone())
+            } else {
+                let cmdline = read_cmdline(pid)
+                    .ok()
+                    .and_then(|raw| normalize_cmdline(&raw));
+                let exe = read_exe_path(pid);
+                let icon_name = resolve_process_icon_name(
+                    pid,
+                    status.uid,
+                    current_uid,
+                    exe.as_deref(),
+                    cmdline.as_deref(),
+                    &status.name,
+                    &mut desktop_icon_cache,
+                );
+                next_cache.insert(
+                    key,
+                    CachedProcMeta {
+                        cmdline: cmdline.clone(),
+                        icon_name: icon_name.clone(),
+                    },
+                );
+                (cmdline, icon_name)
+            }
+        } else {
+            let cmdline = read_cmdline(pid)
+                .ok()
+                .and_then(|raw| normalize_cmdline(&raw));
+            let exe = read_exe_path(pid);
+            let icon_name = resolve_process_icon_name(
+                pid,
+                status.uid,
+                current_uid,
+                exe.as_deref(),
+                cmdline.as_deref(),
+                &status.name,
+                &mut desktop_icon_cache,
+            );
+            (cmdline, icon_name)
+        };
 
         processes.push(ProcessInfo {
             pid,
@@ -439,6 +488,11 @@ fn scan_processes(token: &tokio_util::sync::CancellationToken) -> Vec<ProcessInf
             icon_name,
         });
     }
+
+    next_cache.retain(|key, _| seen_keys.contains(key));
+    *PROCESS_STATIC_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = next_cache;
 
     processes.sort_by(|a, b| match (a.rss_bytes, b.rss_bytes) {
         (Some(a_s), Some(b_s)) => b_s.cmp(&a_s),

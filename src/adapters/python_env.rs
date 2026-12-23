@@ -55,80 +55,118 @@ impl EnvironmentAdapter for PythonEnvAdapter {
     }
 
     async fn detect_version_managers(&self) -> Vec<VersionManagerInfo> {
-        let mut managers = Vec::new();
-
-        if command_exists("conda") {
-            if let Ok(output) = run_command("conda", &["env", "list", "--json"], 5).await {
-                let versions = serde_json::from_str::<CondaEnvList>(&output.stdout)
-                    .map(|e| {
-                        e.envs
-                            .into_iter()
-                            .map(|p| ManagedVersion {
-                                version: conda_env_name(&p),
-                                active: false,
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                managers.push(VersionManagerInfo {
-                    name: "conda".into(),
-                    managed_versions: versions,
-                    path: resolve_path("conda").await.unwrap_or_default(),
-                });
+        let conda_fut = async {
+            if !command_exists("conda") {
+                return None;
             }
-        }
+            let output = run_command("conda", &["env", "list", "--json"], 5)
+                .await
+                .ok()?;
+            let versions = serde_json::from_str::<CondaEnvList>(&output.stdout)
+                .map(|e| {
+                    e.envs
+                        .into_iter()
+                        .map(|p| ManagedVersion {
+                            version: conda_env_name(&p),
+                            active: false,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(VersionManagerInfo {
+                name: "conda".into(),
+                managed_versions: versions,
+                path: resolve_path("conda").await.unwrap_or_default(),
+            })
+        };
 
-        if command_exists("uv") && run_command("uv", &["--version"], 5).await.is_ok() {
-            managers.push(VersionManagerInfo {
+        let uv_fut = async {
+            if !command_exists("uv") || run_command("uv", &["--version"], 5).await.is_err() {
+                return None;
+            }
+            Some(VersionManagerInfo {
                 name: "uv".into(),
                 managed_versions: Vec::new(),
                 path: resolve_path("uv").await.unwrap_or_default(),
-            });
-        }
+            })
+        };
 
+        let conda_task = tokio::spawn(conda_fut);
+        let uv_task = tokio::spawn(uv_fut);
+        let conda_vm = conda_task.await.ok().flatten();
+        let uv_vm = uv_task.await.ok().flatten();
+        let mut managers = Vec::new();
+        if let Some(vm) = conda_vm {
+            managers.push(vm);
+        }
+        if let Some(vm) = uv_vm {
+            managers.push(vm);
+        }
         managers
     }
 
     async fn list_global_packages(&self) -> Vec<GlobalPackageInfo> {
-        let mut packages = Vec::<GlobalPackageInfo>::new();
-
-        if command_exists("pip3") {
+        let pip_packages_task = tokio::spawn(async {
+            if !command_exists("pip3") {
+                return Vec::new();
+            }
             match run_command("pip3", &["list", "--format=json"], 5).await {
-                Ok(output) => {
-                    let parsed = serde_json::from_str::<Vec<PipPkg>>(&output.stdout).map_or_else(
-                        |e| {
-                            tracing::warn!("pip json parse: {e}");
-                            Vec::new()
-                        },
-                        |pkgs| {
-                            pkgs.into_iter()
-                                .map(|p| GlobalPackageInfo {
-                                    manager: "pip".into(),
-                                    name: p.name,
-                                    version: p.version,
-                                })
-                                .collect::<Vec<_>>()
-                        },
-                    );
-                    packages.extend(parsed);
+                Ok(output) => serde_json::from_str::<Vec<PipPkg>>(&output.stdout).map_or_else(
+                    |e| {
+                        tracing::warn!("pip json parse: {e}");
+                        Vec::new()
+                    },
+                    |pkgs| {
+                        pkgs.into_iter()
+                            .map(|p| GlobalPackageInfo {
+                                manager: "pip".into(),
+                                name: p.name,
+                                version: p.version,
+                            })
+                            .collect::<Vec<_>>()
+                    },
+                ),
+                Err(e) => {
+                    tracing::warn!("pip3 list: {e}");
+                    Vec::new()
                 }
-                Err(e) => tracing::warn!("pip3 list: {e}"),
             }
-        }
+        });
 
-        if command_exists("uv") {
+        let uv_tools_task = tokio::spawn(async {
+            if !command_exists("uv") {
+                return Vec::new();
+            }
             match run_command("uv", &["tool", "list"], 10).await {
-                Ok(output) => packages.extend(parse_uv_tool_list(&output.stdout)),
-                Err(e) => tracing::warn!("uv tool list: {e}"),
+                Ok(output) => parse_uv_tool_list(&output.stdout),
+                Err(e) => {
+                    tracing::warn!("uv tool list: {e}");
+                    Vec::new()
+                }
             }
-        }
+        });
 
-        if command_exists("pipx") {
-            match run_command("pipx", &["list", "--json"], 10).await {
-                Ok(output) => packages.extend(parse_pipx_list_json(&output.stdout)),
-                Err(e) => tracing::warn!("pipx list --json: {e}"),
+        let pipx_apps_task = tokio::spawn(async {
+            if !command_exists("pipx") {
+                return Vec::new();
             }
-        }
+            match run_command("pipx", &["list", "--json"], 10).await {
+                Ok(output) => parse_pipx_list_json(&output.stdout),
+                Err(e) => {
+                    tracing::warn!("pipx list --json: {e}");
+                    Vec::new()
+                }
+            }
+        });
+
+        let pip_packages = pip_packages_task.await.unwrap_or_default();
+        let uv_tools = uv_tools_task.await.unwrap_or_default();
+        let pipx_apps = pipx_apps_task.await.unwrap_or_default();
+        let mut packages =
+            Vec::with_capacity(pip_packages.len() + uv_tools.len() + pipx_apps.len());
+        packages.extend(pip_packages);
+        packages.extend(uv_tools);
+        packages.extend(pipx_apps);
 
         normalize_global_packages(packages)
     }

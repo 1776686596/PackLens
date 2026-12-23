@@ -4,7 +4,6 @@ use crate::i18n::{pick, Language};
 use crate::services::disk;
 use crate::util::{display_name, normalize_path};
 
-#[derive(Clone)]
 pub(super) struct DiskDataset {
     pub(super) children_map: HashMap<String, Vec<disk::FolderUsage>>,
     pub(super) roots: Vec<String>,
@@ -301,19 +300,16 @@ pub(super) fn sort_children(items: &mut [disk::FolderUsage], sort: EntrySort) {
             items.sort_by(|a, b| a.size.cmp(&b.size).then_with(|| a.name.cmp(&b.name)));
         }
         EntrySort::NameAsc => {
-            items.sort_by(|a, b| {
-                a.name
-                    .to_lowercase()
-                    .cmp(&b.name.to_lowercase())
-                    .then_with(|| b.size.cmp(&a.size))
+            items.sort_by_cached_key(|item| {
+                (item.name.to_lowercase(), std::cmp::Reverse(item.size))
             });
         }
         EntrySort::NameDesc => {
-            items.sort_by(|a, b| {
-                b.name
-                    .to_lowercase()
-                    .cmp(&a.name.to_lowercase())
-                    .then_with(|| b.size.cmp(&a.size))
+            items.sort_by_cached_key(|item| {
+                (
+                    std::cmp::Reverse(item.name.to_lowercase()),
+                    std::cmp::Reverse(item.size),
+                )
             });
         }
     }

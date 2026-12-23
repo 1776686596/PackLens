@@ -5,7 +5,6 @@ mod treemap;
 use adw::prelude::*;
 use gtk::glib;
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Once;
@@ -14,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::i18n::{pick, Language};
 use crate::runtime;
 use crate::services::disk;
-use crate::ui::common::{clear_box, clear_list_box};
+use crate::ui::common::clear_box;
 use crate::util::{format_size, normalize_path, percent_f64};
 
 use dialogs::{format_disk_progress, show_disk_entry_context_menu};
@@ -98,6 +97,14 @@ const DISK_PAGE_CSS: &str = r"
   min-height: 6px;
   border-radius: 999px;
 }
+
+.disk-detail-row {
+  padding: 6px 10px;
+}
+
+.disk-detail-title {
+  font-weight: 500;
+}
 ";
 
 struct LeftPaneWidgets {
@@ -117,7 +124,7 @@ struct LeftPaneWidgets {
 }
 
 struct RightPaneWidgets {
-    scrolled: gtk::ScrolledWindow,
+    container: gtk::Box,
     filter_all_btn: gtk::ToggleButton,
     filter_dir_btn: gtk::ToggleButton,
     filter_file_btn: gtk::ToggleButton,
@@ -125,8 +132,31 @@ struct RightPaneWidgets {
     name_col_label: gtk::Label,
     size_col_btn: gtk::Button,
     size_col_label: gtk::Label,
-    details_list: gtk::ListBox,
+    details_stack: gtk::Stack,
+    details_empty_row: adw::ActionRow,
+    details_store: gtk::gio::ListStore,
+    details_scrolled: gtk::ScrolledWindow,
     details_footer: gtk::Label,
+}
+
+#[derive(Clone)]
+struct DiskRowItem {
+    rank: usize,
+    entry: disk::FolderUsage,
+    shown_size: u64,
+    child_count: Option<usize>,
+}
+
+struct DiskRowWidgets {
+    root: gtk::Box,
+    icon: gtk::Image,
+    title: gtk::Label,
+    subtitle: gtk::Label,
+    share_label: gtk::Label,
+    size_label: gtk::Label,
+    usage_bar: gtk::ProgressBar,
+    chevron: gtk::Image,
+    bound: Rc<RefCell<Option<DiskRowItem>>>,
 }
 
 struct DiskPage {
@@ -150,17 +180,19 @@ struct DiskPage {
     name_col_label: gtk::Label,
     size_col_btn: gtk::Button,
     size_col_label: gtk::Label,
-    details_list: gtk::ListBox,
+    details_stack: gtk::Stack,
+    details_empty_row: adw::ActionRow,
+    details_store: gtk::gio::ListStore,
+    details_scrolled: gtk::ScrolledWindow,
     details_footer: gtk::Label,
     treemap_cache: RefCell<TreemapCache>,
     treemap_version: Cell<u64>,
-    details_render_seq: Cell<u64>,
     visible_children: RefCell<Vec<disk::FolderUsage>>,
     hover_path: RefCell<Option<String>>,
     entry_filter: Cell<EntryFilter>,
     entry_sort: Cell<EntrySort>,
     current_root: RefCell<String>,
-    dataset: RefCell<Option<DiskDataset>>,
+    dataset: RefCell<Option<Rc<DiskDataset>>>,
     active_scan_id: Cell<u64>,
     scan_task_token: RefCell<Option<CancellationToken>>,
     page_token: CancellationToken,
@@ -184,7 +216,7 @@ pub fn build(token: &CancellationToken, lang: Language) -> adw::NavigationPage {
     main_paned.set_shrink_start_child(true);
     main_paned.set_shrink_end_child(true);
     main_paned.set_start_child(Some(&left.container));
-    main_paned.set_end_child(Some(&right.scrolled));
+    main_paned.set_end_child(Some(&right.container));
     install_paned_ratio_guard(&main_paned, &left.treemap_area);
 
     stack.add_named(&main_paned, Some("content"));
@@ -213,11 +245,13 @@ pub fn build(token: &CancellationToken, lang: Language) -> adw::NavigationPage {
         name_col_label: right.name_col_label,
         size_col_btn: right.size_col_btn,
         size_col_label: right.size_col_label,
-        details_list: right.details_list,
+        details_stack: right.details_stack,
+        details_empty_row: right.details_empty_row,
+        details_store: right.details_store,
+        details_scrolled: right.details_scrolled,
         details_footer: right.details_footer,
         treemap_cache: RefCell::new(TreemapCache::default()),
         treemap_version: Cell::new(0),
-        details_render_seq: Cell::new(0),
         visible_children: RefCell::new(Vec::new()),
         hover_path: RefCell::new(None),
         entry_filter: Cell::new(EntryFilter::All),
@@ -231,6 +265,7 @@ pub fn build(token: &CancellationToken, lang: Language) -> adw::NavigationPage {
         lang,
     });
 
+    install_details_list_view(&page);
     wire_treemap_interactions(&page);
     wire_toolbar_and_filters(&page);
     page.start_scan(disk::ScanMode::Fast);
@@ -267,7 +302,6 @@ pub fn build(token: &CancellationToken, lang: Language) -> adw::NavigationPage {
 impl DiskPage {
     fn render(self: &Rc<Self>) {
         clear_box(&self.breadcrumb_host);
-        clear_list_box(&self.details_list);
 
         let root_path = normalize_path(self.current_root.borrow().as_str());
         self.home_button.set_sensitive(root_path != "/");
@@ -275,8 +309,10 @@ impl DiskPage {
 
         self.render_breadcrumbs(&root_path);
 
-        let dataset = self.dataset.borrow().clone();
+        let dataset = self.dataset.borrow().as_ref().map(Rc::clone);
         let Some(dataset) = dataset else {
+            self.details_store.remove_all();
+            self.details_stack.set_visible_child_name("empty");
             self.visible_children.borrow_mut().clear();
             self.status_label.set_label(pick(
                 self.lang,
@@ -385,19 +421,17 @@ impl DiskPage {
     }
 
     fn render_details_rows(
-        self: &Rc<Self>,
+        &self,
         dataset: &DiskDataset,
         filtered_children: &[disk::FolderUsage],
         total_count: usize,
         shown_size: u64,
     ) {
-        const MAX_DETAIL_ROWS: usize = 500;
-        const CHUNK_SIZE: usize = 30;
-
         let lang = self.lang;
         if filtered_children.is_empty() {
-            let row = adw::ActionRow::builder()
-                .title(match self.entry_filter.get() {
+            self.details_store.remove_all();
+            self.details_empty_row
+                .set_title(match self.entry_filter.get() {
                     EntryFilter::All => pick(
                         lang,
                         "该目录暂无可展示文件",
@@ -407,66 +441,35 @@ impl DiskPage {
                         pick(lang, "当前目录下没有子目录", "No subfolders in this path")
                     }
                     EntryFilter::Files => pick(lang, "当前目录下没有文件", "No files in this path"),
-                })
-                .subtitle(pick(
-                    lang,
-                    "可切换过滤器查看全部",
-                    "Switch filter to see all entries",
-                ))
-                .build();
-            self.details_list.append(&row);
+                });
+            self.details_stack.set_visible_child_name("empty");
             self.details_footer
                 .set_label(pick(lang, "0 条结果", "0 results"));
             return;
         }
 
-        let seq = self.details_render_seq.get().saturating_add(1);
-        self.details_render_seq.set(seq);
-
-        let omitted = filtered_children.len().saturating_sub(MAX_DETAIL_ROWS);
-        let queue = Rc::new(RefCell::new(
-            filtered_children
-                .iter()
-                .take(MAX_DETAIL_ROWS)
-                .enumerate()
-                .map(|(idx, item)| (idx, item.clone()))
-                .collect::<VecDeque<_>>(),
-        ));
-        let dataset = dataset.clone();
-        let weak = Rc::downgrade(self);
-        glib::idle_add_local(move || {
-            let Some(page) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            if page.details_render_seq.get() != seq {
-                return glib::ControlFlow::Break;
-            }
-
-            let mut q = queue.borrow_mut();
-            for _ in 0..CHUNK_SIZE {
-                let Some((idx, item)) = q.pop_front() else {
-                    drop(q);
-                    if omitted > 0 {
-                        let note = adw::ActionRow::builder()
-                            .title(match page.lang {
-                                Language::ZhCn => {
-                                    format!("为保证界面流畅，已省略后 {omitted} 项")
-                                }
-                                Language::En => {
-                                    format!("Omitted {omitted} entries for UI responsiveness")
-                                }
-                            })
-                            .build();
-                        note.add_css_class("dim-label");
-                        page.details_list.append(&note);
-                    }
-                    return glib::ControlFlow::Break;
+        let items: Vec<glib::BoxedAnyObject> = filtered_children
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let child_count = if item.is_dir {
+                    dataset.child_count(&item.path)
+                } else {
+                    None
                 };
-                let row = build_detail_row(&page, &dataset, idx, &item, shown_size);
-                page.details_list.append(&row);
-            }
-            glib::ControlFlow::Continue
-        });
+                glib::BoxedAnyObject::new(DiskRowItem {
+                    rank: idx + 1,
+                    entry: item.clone(),
+                    shown_size,
+                    child_count,
+                })
+            })
+            .collect();
+
+        self.details_store
+            .splice(0, self.details_store.n_items(), &items);
+        self.details_scrolled.vadjustment().set_value(0.0);
+        self.details_stack.set_visible_child_name("list");
 
         let dir_count = filtered_children.iter().filter(|item| item.is_dir).count();
         let file_count = filtered_children.len().saturating_sub(dir_count);
@@ -599,7 +602,7 @@ impl DiskPage {
             "/".to_string()
         };
 
-        *self.dataset.borrow_mut() = Some(new_dataset);
+        *self.dataset.borrow_mut() = Some(Rc::new(new_dataset));
         *self.current_root.borrow_mut() = next_root;
 
         if is_final {
@@ -622,99 +625,203 @@ impl DiskPage {
     }
 }
 
-fn build_detail_row(
-    page: &Rc<DiskPage>,
-    dataset: &DiskDataset,
-    idx: usize,
-    item: &disk::FolderUsage,
-    shown_size: u64,
-) -> adw::ActionRow {
-    let lang = page.lang;
-    let kind = if item.is_dir {
-        pick(lang, "目录", "Directory")
-    } else {
-        pick(lang, "文件", "File")
-    };
-    let icon_name = if item.is_dir {
-        "folder-symbolic"
-    } else {
-        "text-x-generic-symbolic"
-    };
-    let share = percent_f64(item.size, shown_size);
+fn install_details_list_view(page: &Rc<DiskPage>) {
+    let selection = gtk::NoSelection::new(Some(page.details_store.clone()));
+    let factory = gtk::SignalListItemFactory::new();
 
-    let row = adw::ActionRow::builder()
-        .title(glib::markup_escape_text(&format!(
-            "{}. {}",
-            idx + 1,
-            item.name
-        )))
-        .subtitle(glib::markup_escape_text(&format!(
-            "{kind} · {}",
-            compact_path_for_label(&item.path, 72)
-        )))
-        .build();
-    row.set_tooltip_text(Some(&item.path));
-    row.add_prefix(&gtk::Image::from_icon_name(icon_name));
-
-    let suffix_box = gtk::Box::new(gtk::Orientation::Vertical, 3);
-    suffix_box.set_halign(gtk::Align::End);
-
-    let top_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let share_label = gtk::Label::new(Some(&format!("{share:.1}%")));
-    share_label.add_css_class("caption");
-    share_label.add_css_class("dim-label");
-    let size_label = gtk::Label::new(Some(&format_size(item.size)));
-    size_label.add_css_class("disk-row-size");
-    size_label.add_css_class("monospace");
-
-    let usage_bar = gtk::ProgressBar::new();
-    usage_bar.add_css_class("disk-usage-bar");
-    usage_bar.set_fraction((share / 100.0).clamp(0.0, 1.0));
-    usage_bar.set_show_text(false);
-
-    top_line.append(&share_label);
-    top_line.append(&size_label);
-    suffix_box.append(&top_line);
-    suffix_box.append(&usage_bar);
-    row.add_suffix(&suffix_box);
-
-    if item.is_dir {
-        row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
-        row.set_activatable(true);
-
-        let path = item.path.clone();
+    {
         let weak = Rc::downgrade(page);
-        row.connect_activated(move |_| {
-            if let Some(page) = weak.upgrade() {
-                page.navigate_to(&path);
+        let lang = page.lang;
+        factory.connect_setup(move |_, item| {
+            let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            let widgets = build_recycled_detail_row(&weak, lang);
+            item.set_child(Some(&widgets.root));
+            unsafe {
+                item.set_data("disk-row-widgets", widgets);
             }
         });
     }
 
-    let row_right_click = gtk::GestureClick::new();
-    row_right_click.set_button(3);
     {
-        let row_ref = row.clone();
-        let entry = item.clone();
-        let child_count = if item.is_dir {
-            dataset.child_count(&item.path)
-        } else {
-            None
+        let lang = page.lang;
+        factory.connect_bind(move |_, item| {
+            let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+                return;
+            };
+            let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
+                return;
+            };
+            let row_data: std::cell::Ref<DiskRowItem> = obj.borrow();
+            let widgets = unsafe { item.data::<DiskRowWidgets>("disk-row-widgets") };
+            let Some(widgets_ptr) = widgets else {
+                return;
+            };
+            let widgets = unsafe { widgets_ptr.as_ref() };
+            bind_detail_row(widgets, &row_data, lang);
+        });
+    }
+
+    factory.connect_unbind(|_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
         };
-        row_right_click.connect_pressed(move |_, _, x, y| {
+        let widgets = unsafe { item.data::<DiskRowWidgets>("disk-row-widgets") };
+        if let Some(widgets_ptr) = widgets {
+            let widgets = unsafe { widgets_ptr.as_ref() };
+            *widgets.bound.borrow_mut() = None;
+        }
+    });
+
+    let list_view = gtk::ListView::new(Some(selection), Some(factory));
+    list_view.add_css_class("boxed-list");
+    page.details_scrolled.set_child(Some(&list_view));
+}
+
+fn build_recycled_detail_row(weak_page: &Weak<DiskPage>, lang: Language) -> DiskRowWidgets {
+    let root = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    root.add_css_class("disk-detail-row");
+
+    let icon = gtk::Image::from_icon_name("folder-symbolic");
+    icon.set_valign(gtk::Align::Center);
+
+    let text_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    text_box.set_hexpand(true);
+    text_box.set_valign(gtk::Align::Center);
+
+    let title = gtk::Label::new(None);
+    title.set_halign(gtk::Align::Start);
+    title.set_xalign(0.0);
+    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    title.add_css_class("disk-detail-title");
+
+    let subtitle = gtk::Label::new(None);
+    subtitle.set_halign(gtk::Align::Start);
+    subtitle.set_xalign(0.0);
+    subtitle.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    subtitle.add_css_class("caption");
+    subtitle.add_css_class("dim-label");
+
+    text_box.append(&title);
+    text_box.append(&subtitle);
+
+    let suffix_box = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    suffix_box.set_halign(gtk::Align::End);
+    suffix_box.set_valign(gtk::Align::Center);
+
+    let top_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    top_line.set_halign(gtk::Align::End);
+    let share_label = gtk::Label::new(None);
+    share_label.add_css_class("caption");
+    share_label.add_css_class("dim-label");
+    let size_label = gtk::Label::new(None);
+    size_label.add_css_class("disk-row-size");
+    size_label.add_css_class("monospace");
+    top_line.append(&share_label);
+    top_line.append(&size_label);
+
+    let usage_bar = gtk::ProgressBar::new();
+    usage_bar.add_css_class("disk-usage-bar");
+    usage_bar.set_show_text(false);
+
+    suffix_box.append(&top_line);
+    suffix_box.append(&usage_bar);
+
+    let chevron = gtk::Image::from_icon_name("go-next-symbolic");
+    chevron.set_valign(gtk::Align::Center);
+
+    root.append(&icon);
+    root.append(&text_box);
+    root.append(&suffix_box);
+    root.append(&chevron);
+
+    let bound: Rc<RefCell<Option<DiskRowItem>>> = Rc::new(RefCell::new(None));
+
+    let left_click = gtk::GestureClick::new();
+    left_click.set_button(1);
+    {
+        let bound = bound.clone();
+        let weak = weak_page.clone();
+        left_click.connect_released(move |_, _, _, _| {
+            let target = bound
+                .borrow()
+                .as_ref()
+                .filter(|item| item.entry.is_dir)
+                .map(|item| item.entry.path.clone());
+            if let (Some(path), Some(page)) = (target, weak.upgrade()) {
+                page.navigate_to(&path);
+            }
+        });
+    }
+    root.add_controller(left_click);
+
+    let right_click = gtk::GestureClick::new();
+    right_click.set_button(3);
+    {
+        let bound = bound.clone();
+        let root_ref = root.clone();
+        right_click.connect_pressed(move |_, _, x, y| {
+            let Some(item) = bound.borrow().clone() else {
+                return;
+            };
             show_disk_entry_context_menu(
-                &row_ref,
+                &root_ref,
                 x,
                 y,
-                entry.clone(),
-                shown_size,
-                child_count,
+                item.entry,
+                item.shown_size,
+                item.child_count,
                 lang,
             );
         });
     }
-    row.add_controller(row_right_click);
-    row
+    root.add_controller(right_click);
+
+    DiskRowWidgets {
+        root,
+        icon,
+        title,
+        subtitle,
+        share_label,
+        size_label,
+        usage_bar,
+        chevron,
+        bound,
+    }
+}
+
+fn bind_detail_row(widgets: &DiskRowWidgets, item: &DiskRowItem, lang: Language) {
+    let entry = &item.entry;
+    let kind = if entry.is_dir {
+        pick(lang, "目录", "Directory")
+    } else {
+        pick(lang, "文件", "File")
+    };
+    let icon_name = if entry.is_dir {
+        "folder-symbolic"
+    } else {
+        "text-x-generic-symbolic"
+    };
+    let share = percent_f64(entry.size, item.shown_size);
+
+    widgets.icon.set_icon_name(Some(icon_name));
+    widgets
+        .title
+        .set_text(&format!("{}. {}", item.rank, entry.name));
+    widgets.subtitle.set_text(&format!(
+        "{kind} · {}",
+        compact_path_for_label(&entry.path, 72)
+    ));
+    widgets.root.set_tooltip_text(Some(&entry.path));
+    widgets.share_label.set_text(&format!("{share:.1}%"));
+    widgets.size_label.set_text(&format_size(entry.size));
+    widgets
+        .usage_bar
+        .set_fraction((share / 100.0).clamp(0.0, 1.0));
+    widgets.chevron.set_visible(entry.is_dir);
+
+    *widgets.bound.borrow_mut() = Some(item.clone());
 }
 
 fn wire_treemap_interactions(page: &Rc<DiskPage>) {
@@ -818,9 +925,11 @@ fn handle_treemap_motion(page: &DiskPage, x: f64, y: f64) {
             changed = true;
         }
     }
-    if changed {
-        page.treemap_area.queue_draw();
+    if !changed {
+        return;
     }
+
+    page.treemap_area.queue_draw();
 
     match hit {
         Some(tile) => {
@@ -891,8 +1000,8 @@ fn wire_toolbar_and_filters(page: &Rc<DiskPage>) {
         if current == "/" {
             return;
         }
-        let dataset = p.dataset.borrow().clone();
-        let parent = choose_up_target(&current, dataset.as_ref());
+        let dataset = p.dataset.borrow().as_ref().map(Rc::clone);
+        let parent = choose_up_target(&current, dataset.as_deref());
         p.navigate_to(&parent);
     });
 
@@ -1159,13 +1268,9 @@ fn build_toolbar_row(lang: Language) -> (gtk::Box, ToolbarControls) {
 }
 
 fn build_right_pane(lang: Language) -> RightPaneWidgets {
-    let scrolled = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .vexpand(true)
-        .build();
-    scrolled.set_hexpand(true);
-
     let right_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    right_box.set_hexpand(true);
+    right_box.set_vexpand(true);
     right_box.set_margin_top(12);
     right_box.set_margin_bottom(12);
     right_box.set_margin_start(12);
@@ -1181,6 +1286,7 @@ fn build_right_pane(lang: Language) -> RightPaneWidgets {
         "Shows all files and subfolders in current path (left-click drill down, right-click actions)",
     )));
     details_hint.set_halign(gtk::Align::Start);
+    details_hint.set_wrap(true);
     details_hint.add_css_class("dim-label");
 
     let filter_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -1228,15 +1334,31 @@ fn build_right_pane(lang: Language) -> RightPaneWidgets {
     list_header.append(&name_col_btn);
     list_header.append(&size_col_btn);
 
-    let details_list = gtk::ListBox::new();
-    details_list.add_css_class("boxed-list");
-    details_list.set_selection_mode(gtk::SelectionMode::None);
-
+    let details_store = gtk::gio::ListStore::new::<glib::BoxedAnyObject>();
     let details_scrolled = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vexpand(true)
-        .child(&details_list)
         .build();
+
+    let details_empty_list = gtk::ListBox::new();
+    details_empty_list.add_css_class("boxed-list");
+    details_empty_list.set_selection_mode(gtk::SelectionMode::None);
+    details_empty_list.set_valign(gtk::Align::Start);
+    let details_empty_row = adw::ActionRow::builder()
+        .title(pick(lang, "暂无数据", "No data yet"))
+        .subtitle(pick(
+            lang,
+            "可切换过滤器查看全部",
+            "Switch filter to see all entries",
+        ))
+        .build();
+    details_empty_list.append(&details_empty_row);
+
+    let details_stack = gtk::Stack::new();
+    details_stack.set_vexpand(true);
+    details_stack.add_named(&details_scrolled, Some("list"));
+    details_stack.add_named(&details_empty_list, Some("empty"));
+    details_stack.set_visible_child_name("empty");
 
     let details_footer = gtk::Label::new(None);
     details_footer.set_halign(gtk::Align::Start);
@@ -1246,13 +1368,11 @@ fn build_right_pane(lang: Language) -> RightPaneWidgets {
     right_box.append(&details_hint);
     right_box.append(&filter_row);
     right_box.append(&list_header);
-    right_box.append(&details_scrolled);
+    right_box.append(&details_stack);
     right_box.append(&details_footer);
 
-    scrolled.set_child(Some(&right_box));
-
     RightPaneWidgets {
-        scrolled,
+        container: right_box,
         filter_all_btn,
         filter_dir_btn,
         filter_file_btn,
@@ -1260,7 +1380,10 @@ fn build_right_pane(lang: Language) -> RightPaneWidgets {
         name_col_label,
         size_col_btn,
         size_col_label,
-        details_list,
+        details_stack,
+        details_empty_row,
+        details_store,
+        details_scrolled,
         details_footer,
     }
 }

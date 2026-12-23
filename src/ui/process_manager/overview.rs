@@ -108,6 +108,14 @@ const PROCESS_PAGE_CSS: &str = r"
 .pm-row-rss {
   font-weight: 650;
 }
+
+.pm-process-row {
+  padding: 6px 10px;
+}
+
+.pm-process-title {
+  font-weight: 500;
+}
 ";
 
 pub(super) struct MetricCard {

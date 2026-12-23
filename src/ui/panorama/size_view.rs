@@ -1,7 +1,6 @@
 use adw::prelude::*;
 use gtk::glib;
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::rc::Rc;
 use tokio_util::sync::CancellationToken;
 
@@ -11,7 +10,6 @@ use crate::services::package_size::{
     calculate_package_size_details, PackageTarget, SizeEntry, SizeScanError, SizeScanEvent,
     SizeScanPhase, SizeScanProgress, SizeScanResult,
 };
-use crate::ui::common::clear_box;
 use crate::util::{format_duration_ms, format_size, percent_f64};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -44,13 +42,28 @@ impl EntryViewMode {
     }
 }
 
+struct SizeRowItem {
+    entry: SizeEntry,
+    pct: f64,
+}
+
+struct SizeRowWidgets {
+    path_label: gtk::Label,
+    value_label: gtk::Label,
+    bar: gtk::ProgressBar,
+    meta_label: gtk::Label,
+}
+
 pub(super) struct SizeView {
-    scroll: gtk::ScrolledWindow,
+    container: gtk::Box,
     detail_stack: gtk::Stack,
     detail_size_row: adw::ActionRow,
     summary_row: adw::ActionRow,
     targets_row: adw::ActionRow,
-    detail_list: gtk::Box,
+    list_stack: gtk::Stack,
+    list_empty_label: gtk::Label,
+    list_scrolled: gtk::ScrolledWindow,
+    list_store: gtk::gio::ListStore,
     refresh_btn: gtk::Button,
     cancel_btn: gtk::Button,
     percent_mode_dropdown: gtk::DropDown,
@@ -89,10 +102,28 @@ pub(super) fn build_size_view(
     let (mode_row, percent_mode_dropdown, entry_view_dropdown) = build_mode_controls(lang);
     group.add(&mode_row);
 
-    let detail_list = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    detail_list.set_hexpand(true);
-    detail_list.add_css_class("boxed-list");
-    group.add(&detail_list);
+    let list_store = gtk::gio::ListStore::new::<glib::BoxedAnyObject>();
+    let selection = gtk::NoSelection::new(Some(list_store.clone()));
+    let list_view = gtk::ListView::new(Some(selection), Some(build_size_row_factory(lang)));
+    list_view.add_css_class("boxed-list");
+
+    let list_scrolled = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&list_view)
+        .build();
+
+    let list_empty_label = gtk::Label::new(None);
+    list_empty_label.set_halign(gtk::Align::Start);
+    list_empty_label.set_valign(gtk::Align::Start);
+    list_empty_label.add_css_class("dim-label");
+    list_empty_label.set_margin_top(8);
+
+    let list_stack = gtk::Stack::new();
+    list_stack.set_vexpand(true);
+    list_stack.add_named(&list_scrolled, Some("list"));
+    list_stack.add_named(&list_empty_label, Some("empty"));
+    list_stack.set_visible_child_name("empty");
 
     let back_btn = gtk::Button::with_label(pick(lang, "返回详情", "Back to details"));
     back_btn.set_halign(gtk::Align::Start);
@@ -103,35 +134,32 @@ pub(super) fn build_size_view(
     cancel_btn.set_sensitive(false);
 
     let btn_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    btn_box.set_margin_top(8);
-    btn_box.set_margin_bottom(8);
-    btn_box.set_margin_start(12);
-    btn_box.set_margin_end(12);
+    btn_box.set_margin_top(4);
+    btn_box.set_margin_bottom(4);
     btn_box.append(&back_btn);
     btn_box.append(&refresh_btn);
     btn_box.append(&cancel_btn);
 
-    let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let container = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    container.set_vexpand(true);
     container.set_margin_top(12);
     container.set_margin_bottom(12);
     container.set_margin_start(12);
     container.set_margin_end(12);
     container.append(&btn_box);
     container.append(&group);
-
-    let scroll = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .vexpand(true)
-        .child(&container)
-        .build();
+    container.append(&list_stack);
 
     let view = Rc::new(SizeView {
-        scroll,
+        container,
         detail_stack: detail_stack.clone(),
         detail_size_row: detail_size_row.clone(),
         summary_row,
         targets_row,
-        detail_list,
+        list_stack,
+        list_empty_label,
+        list_scrolled,
+        list_store,
         refresh_btn,
         cancel_btn,
         percent_mode_dropdown,
@@ -151,8 +179,8 @@ pub(super) fn build_size_view(
 }
 
 impl SizeView {
-    pub(super) fn widget(&self) -> &gtk::ScrolledWindow {
-        &self.scroll
+    pub(super) fn widget(&self) -> &gtk::Box {
+        &self.container
     }
 
     pub(super) fn connect_rescan(&self, callback: impl Fn() + 'static) {
@@ -178,7 +206,9 @@ impl SizeView {
         self.summary_row.set_subtitle("-");
         self.targets_row.set_subtitle("-");
         self.targets_row.set_tooltip_text(None);
-        clear_box(&self.detail_list);
+        self.list_store.remove_all();
+        self.list_empty_label.set_text("");
+        self.list_stack.set_visible_child_name("empty");
     }
 
     pub(super) fn start_scan(self: &Rc<Self>, pkg: PackageTarget) {
@@ -187,7 +217,9 @@ impl SizeView {
         let scan_token = self.page_token.child_token();
         *self.scan_token.borrow_mut() = Some(scan_token.clone());
 
-        clear_box(&self.detail_list);
+        self.list_store.remove_all();
+        self.list_empty_label.set_text("");
+        self.list_stack.set_visible_child_name("empty");
         self.summary_row
             .set_subtitle(pick(self.lang, "计算中...", "Calculating..."));
         self.targets_row
@@ -333,32 +365,67 @@ impl SizeView {
         self.detail_size_row.set_subtitle(&summary_text);
 
         self.total_size.set(scan.total_size);
-        self.entries.borrow_mut().clone_from(&scan.entries);
-
-        render_size_entries_incremental(
-            &self.detail_list,
-            scan.entries,
-            scan.total_size,
-            self.percent_mode.get(),
-            self.entry_view.get(),
-            self.lang,
-        );
+        *self.entries.borrow_mut() = scan.entries;
+        self.rerender_entries();
     }
 
     fn rerender_entries(&self) {
-        let entries = self.entries.borrow().clone();
+        let entries = self.entries.borrow();
         if entries.is_empty() {
+            self.list_store.remove_all();
+            self.list_stack.set_visible_child_name("empty");
             return;
         }
-        clear_box(&self.detail_list);
-        render_size_entries_incremental(
-            &self.detail_list,
-            entries,
-            self.total_size.get(),
-            self.percent_mode.get(),
-            self.entry_view.get(),
-            self.lang,
-        );
+
+        let mode = self.percent_mode.get();
+        let view_mode = self.entry_view.get();
+        let total_size = self.total_size.get();
+
+        let filtered: Vec<&SizeEntry> = entries
+            .iter()
+            .filter(|entry| match view_mode {
+                EntryViewMode::Folders => entry.is_dir,
+                EntryViewMode::Files => !entry.is_dir,
+            })
+            .collect();
+
+        if filtered.is_empty() {
+            self.list_store.remove_all();
+            self.list_empty_label
+                .set_text(match (self.lang, view_mode) {
+                    (Language::ZhCn, EntryViewMode::Folders) => "当前结果没有可展示的文件夹项",
+                    (Language::ZhCn, EntryViewMode::Files) => "当前结果没有可展示的文件项",
+                    (Language::En, EntryViewMode::Folders) => {
+                        "No folder entries for current result"
+                    }
+                    (Language::En, EntryViewMode::Files) => "No file entries for current result",
+                });
+            self.list_stack.set_visible_child_name("empty");
+            return;
+        }
+
+        let max_size = filtered.first().map_or(0_u64, |entry| entry.size);
+        let items: Vec<glib::BoxedAnyObject> = filtered
+            .into_iter()
+            .map(|entry| {
+                let pct = match mode {
+                    PercentageMode::RelativeMax => {
+                        percent_f64(entry.size, max_size).clamp(0.0, 100.0)
+                    }
+                    PercentageMode::RelativeTotal => {
+                        percent_f64(entry.size, total_size).clamp(0.0, 100.0)
+                    }
+                };
+                glib::BoxedAnyObject::new(SizeRowItem {
+                    entry: entry.clone(),
+                    pct,
+                })
+            })
+            .collect();
+
+        self.list_store.splice(0, self.list_store.n_items(), &items);
+        self.list_scrolled.vadjustment().set_value(0.0);
+        self.list_stack.set_visible_child_name("list");
     }
 }
 
@@ -412,6 +479,117 @@ fn wire_size_view_controls(view: &Rc<SizeView>, back_btn: &gtk::Button) {
             view_ref.refresh_btn.set_sensitive(true);
         });
     }
+}
+
+fn build_size_row_factory(lang: Language) -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+
+        let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        row.add_css_class("size-entry-card");
+        row.set_margin_top(3);
+        row.set_margin_bottom(3);
+        row.set_margin_start(6);
+        row.set_margin_end(6);
+
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+
+        let path_label = gtk::Label::new(None);
+        path_label.set_halign(gtk::Align::Start);
+        path_label.set_hexpand(true);
+        path_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        path_label.set_xalign(0.0);
+
+        let value_label = gtk::Label::new(None);
+        value_label.set_halign(gtk::Align::End);
+        value_label.add_css_class("size-entry-value");
+        value_label.add_css_class("monospace");
+
+        top.append(&path_label);
+        top.append(&value_label);
+
+        let bar = gtk::ProgressBar::new();
+        bar.add_css_class("size-entry-bar");
+        bar.set_show_text(false);
+
+        let meta_label = gtk::Label::new(None);
+        meta_label.add_css_class("size-entry-meta");
+        meta_label.set_xalign(0.0);
+        meta_label.set_halign(gtk::Align::Start);
+
+        row.append(&top);
+        row.append(&bar);
+        row.append(&meta_label);
+
+        item.set_child(Some(&row));
+        unsafe {
+            item.set_data(
+                "size-row-widgets",
+                SizeRowWidgets {
+                    path_label,
+                    value_label,
+                    bar,
+                    meta_label,
+                },
+            );
+        }
+    });
+
+    factory.connect_bind(move |_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
+            return;
+        };
+        let widgets = unsafe { item.data::<SizeRowWidgets>("size-row-widgets") };
+        let Some(widgets_ptr) = widgets else {
+            return;
+        };
+        let widgets = unsafe { widgets_ptr.as_ref() };
+
+        let data: std::cell::Ref<SizeRowItem> = obj.borrow();
+        let entry = &data.entry;
+        let pct = data.pct;
+
+        let path_text = if entry.is_dir {
+            format!("{} {}", pick(lang, "目录", "Dir"), entry.path)
+        } else {
+            format!("{} {}", pick(lang, "文件", "File"), entry.path)
+        };
+        widgets.path_label.set_text(&path_text);
+        widgets.path_label.set_tooltip_text(Some(&entry.path));
+        widgets
+            .value_label
+            .set_text(&format!("{} · {pct:.1}%", format_size(entry.size)));
+
+        widgets.bar.remove_css_class("size-entry-bar-high");
+        widgets.bar.remove_css_class("size-entry-bar-mid");
+        widgets.bar.remove_css_class("size-entry-bar-low");
+        if pct >= 66.0 {
+            widgets.bar.add_css_class("size-entry-bar-high");
+        } else if pct >= 33.0 {
+            widgets.bar.add_css_class("size-entry-bar-mid");
+        } else {
+            widgets.bar.add_css_class("size-entry-bar-low");
+        }
+        widgets.bar.set_fraction((pct / 100.0).clamp(0.0, 1.0));
+
+        widgets.meta_label.set_text(if entry.is_dir {
+            pick(
+                lang,
+                "目录聚合项（含子文件）",
+                "Directory aggregate (includes children)",
+            )
+        } else {
+            pick(lang, "文件明细项", "File detail")
+        });
+    });
+
+    factory
 }
 
 fn build_mode_controls(lang: Language) -> (gtk::Box, gtk::DropDown, gtk::DropDown) {
@@ -541,143 +719,4 @@ fn format_size_scan_progress(progress: &SizeScanProgress, lang: Language) -> Str
             }
         }
     }
-}
-
-fn render_size_entries_incremental(
-    list: &gtk::Box,
-    entries: Vec<SizeEntry>,
-    total_size: u64,
-    mode: PercentageMode,
-    view_mode: EntryViewMode,
-    lang: Language,
-) {
-    const MAX_RENDER_ENTRIES: usize = 1500;
-    const CHUNK_SIZE: usize = 30;
-
-    let filtered_entries: Vec<SizeEntry> = entries
-        .into_iter()
-        .filter(|entry| match view_mode {
-            EntryViewMode::Folders => entry.is_dir,
-            EntryViewMode::Files => !entry.is_dir,
-        })
-        .collect();
-
-    if filtered_entries.is_empty() {
-        let empty = gtk::Label::new(Some(match (lang, view_mode) {
-            (Language::ZhCn, EntryViewMode::Folders) => "当前结果没有可展示的文件夹项",
-            (Language::ZhCn, EntryViewMode::Files) => "当前结果没有可展示的文件项",
-            (Language::En, EntryViewMode::Folders) => "No folder entries for current result",
-            (Language::En, EntryViewMode::Files) => "No file entries for current result",
-        }));
-        empty.set_halign(gtk::Align::Start);
-        empty.add_css_class("dim-label");
-        empty.set_margin_top(8);
-        list.append(&empty);
-        return;
-    }
-
-    let max_size = filtered_entries.first().map_or(0_u64, |entry| entry.size);
-    let omitted = filtered_entries.len().saturating_sub(MAX_RENDER_ENTRIES);
-    let queue = Rc::new(RefCell::new(
-        filtered_entries
-            .into_iter()
-            .take(MAX_RENDER_ENTRIES)
-            .collect::<VecDeque<_>>(),
-    ));
-
-    let list_for_tick = list.clone();
-    glib::idle_add_local(move || {
-        let mut q = queue.borrow_mut();
-        for _ in 0..CHUNK_SIZE {
-            let Some(entry) = q.pop_front() else {
-                drop(q);
-                if omitted > 0 {
-                    let note = gtk::Label::new(Some(&match lang {
-                        Language::ZhCn => format!("为保证界面流畅，已省略 {omitted} 条明细"),
-                        Language::En => {
-                            format!("Omitted {omitted} entries for UI responsiveness")
-                        }
-                    }));
-                    note.set_halign(gtk::Align::Start);
-                    note.add_css_class("dim-label");
-                    note.set_margin_top(6);
-                    list_for_tick.append(&note);
-                }
-                return glib::ControlFlow::Break;
-            };
-            append_size_entry_row(&list_for_tick, &entry, max_size, total_size, mode, lang);
-        }
-        glib::ControlFlow::Continue
-    });
-}
-
-fn append_size_entry_row(
-    list: &gtk::Box,
-    entry: &SizeEntry,
-    max_size: u64,
-    total_size: u64,
-    mode: PercentageMode,
-    lang: Language,
-) {
-    let row = gtk::Box::new(gtk::Orientation::Vertical, 4);
-    row.add_css_class("size-entry-card");
-    row.set_margin_top(3);
-    row.set_margin_bottom(3);
-    row.set_margin_start(6);
-    row.set_margin_end(6);
-
-    let top = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-
-    let path_label = gtk::Label::new(Some(&if entry.is_dir {
-        format!("{} {}", pick(lang, "目录", "Dir"), entry.path)
-    } else {
-        format!("{} {}", pick(lang, "文件", "File"), entry.path)
-    }));
-    path_label.set_halign(gtk::Align::Start);
-    path_label.set_hexpand(true);
-    path_label.set_wrap(true);
-    path_label.set_xalign(0.0);
-
-    let pct = match mode {
-        PercentageMode::RelativeMax => percent_f64(entry.size, max_size).clamp(0.0, 100.0),
-        PercentageMode::RelativeTotal => percent_f64(entry.size, total_size).clamp(0.0, 100.0),
-    };
-    let size_text = format!("{} · {pct:.1}%", format_size(entry.size));
-    let value_label = gtk::Label::new(Some(&size_text));
-    value_label.set_halign(gtk::Align::End);
-    value_label.add_css_class("size-entry-value");
-    value_label.add_css_class("monospace");
-
-    top.append(&path_label);
-    top.append(&value_label);
-
-    let bar = gtk::ProgressBar::new();
-    bar.add_css_class("size-entry-bar");
-    if pct >= 66.0 {
-        bar.add_css_class("size-entry-bar-high");
-    } else if pct >= 33.0 {
-        bar.add_css_class("size-entry-bar-mid");
-    } else {
-        bar.add_css_class("size-entry-bar-low");
-    }
-    bar.set_fraction((pct / 100.0).clamp(0.0, 1.0));
-    bar.set_show_text(false);
-
-    let meta = gtk::Label::new(Some(if entry.is_dir {
-        pick(
-            lang,
-            "目录聚合项（含子文件）",
-            "Directory aggregate (includes children)",
-        )
-    } else {
-        pick(lang, "文件明细项", "File detail")
-    }));
-    meta.add_css_class("size-entry-meta");
-    meta.set_xalign(0.0);
-    meta.set_halign(gtk::Align::Start);
-
-    row.append(&top);
-    row.append(&bar);
-    row.append(&meta);
-    list.append(&row);
 }
