@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use freedesktop_desktop_entry::DesktopEntry;
 use std::sync::LazyLock;
@@ -192,6 +193,158 @@ pub fn terminate_process_checked(
         Some(code) if code == libc::EPERM => Err(TerminateError::PermissionDenied),
         Some(code) if code == libc::ESRCH => Err(TerminateError::NotFound),
         _ => Err(TerminateError::System(err.to_string())),
+    }
+}
+
+pub enum TerminateEvent {
+    Failed {
+        pid: u32,
+        error: String,
+    },
+    Progress {
+        current: usize,
+        total: usize,
+        pid: u32,
+    },
+    Finished {
+        terminated: usize,
+        still_running: usize,
+        failed: usize,
+        not_found: usize,
+        removed_pids: Vec<u32>,
+    },
+}
+
+pub async fn terminate_selected(
+    tx: async_channel::Sender<TerminateEvent>,
+    targets: Vec<ProcessIdentity>,
+    signal: TerminateSignal,
+    current_uid: u32,
+    self_pid: u32,
+) {
+    let total = targets.len();
+    let mut failed = 0usize;
+    let mut not_found = 0usize;
+    let mut signal_sent: Vec<u32> = Vec::new();
+    let mut removed_pids: Vec<u32> = Vec::new();
+
+    for (idx, target) in targets.iter().copied().enumerate() {
+        let current = idx + 1;
+        let pid = target.pid;
+        let _ = tx
+            .send(TerminateEvent::Progress {
+                current,
+                total,
+                pid,
+            })
+            .await;
+
+        let result = tokio::task::spawn_blocking(move || {
+            terminate_process_checked(target, signal, current_uid, self_pid)
+        })
+        .await;
+
+        let outcome = match result {
+            Ok(v) => v,
+            Err(e) => Err(TerminateError::System(e.to_string())),
+        };
+
+        match outcome {
+            Ok(()) => signal_sent.push(pid),
+            Err(TerminateError::NotFound) => {
+                not_found += 1;
+                removed_pids.push(pid);
+            }
+            Err(e) => {
+                failed += 1;
+                let _ = tx
+                    .send(TerminateEvent::Failed {
+                        pid,
+                        error: e.to_string(),
+                    })
+                    .await;
+            }
+        }
+    }
+
+    let (timeout_ms, step_ms) = match signal {
+        TerminateSignal::Term => (900_u64, 90_u64),
+        TerminateSignal::Kill => (350_u64, 70_u64),
+    };
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut pending: HashSet<u32> = signal_sent.iter().copied().collect();
+    while !pending.is_empty() && Instant::now() < deadline {
+        pending.retain(|pid| process_exists(*pid));
+        if pending.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(step_ms)).await;
+    }
+
+    let terminated_pids: Vec<u32> = signal_sent
+        .into_iter()
+        .filter(|pid| !pending.contains(pid))
+        .collect();
+    let terminated = terminated_pids.len();
+    let still_running = pending.len();
+    removed_pids.extend(terminated_pids);
+
+    let _ = tx
+        .send(TerminateEvent::Finished {
+            terminated,
+            still_running,
+            failed,
+            not_found,
+            removed_pids,
+        })
+        .await;
+}
+
+pub fn is_boost_protected_process(p: &ProcessInfo) -> bool {
+    const KEYWORDS: [&str; 27] = [
+        "gnome-shell",
+        "gnome-session",
+        "plasmashell",
+        "kwin_x11",
+        "kwin_wayland",
+        "ksmserver",
+        "kded5",
+        "kded6",
+        "xfce4-session",
+        "xfce4-panel",
+        "cinnamon",
+        "mate-session",
+        "mate-panel",
+        "lxqt-panel",
+        "openbox",
+        "sway",
+        "i3",
+        "wayfire",
+        "weston",
+        "xorg",
+        "xwayland",
+        "dbus-daemon",
+        "systemd",
+        "pipewire",
+        "wireplumber",
+        "pulseaudio",
+        "xdg-desktop-portal",
+    ];
+
+    let name = p.name.to_ascii_lowercase();
+    if KEYWORDS.iter().any(|kw| name.contains(kw)) {
+        return true;
+    }
+    let cmd = p.cmdline.as_deref().unwrap_or("").to_ascii_lowercase();
+    KEYWORDS.iter().any(|kw| cmd.contains(kw))
+}
+
+fn process_exists(pid: u32) -> bool {
+    let path = Path::new("/proc").join(pid.to_string());
+    match fs::metadata(&path) {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     }
 }
 
