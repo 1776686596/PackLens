@@ -14,11 +14,12 @@ use crate::services::process_manager;
 use crate::services::process_manager::{
     ProcessIdentity, ProcessInfo, TerminateError, TerminateSignal,
 };
+use crate::util::{format_size, percent_f64, ratio_f64};
 
 static SCAN_SEQ: AtomicU64 = AtomicU64::new(1);
 static PROCESS_STYLE_ONCE: Once = Once::new();
 
-const PROCESS_PAGE_CSS: &str = r#"
+const PROCESS_PAGE_CSS: &str = r"
 .pm-hero {
   padding: 12px 12px;
   border-radius: 16px;
@@ -119,7 +120,7 @@ const PROCESS_PAGE_CSS: &str = r#"
 .pm-row-rss {
   font-weight: 650;
 }
-"#;
+";
 
 fn ensure_process_style() {
     PROCESS_STYLE_ONCE.call_once(|| {
@@ -136,7 +137,9 @@ fn ensure_process_style() {
     });
 }
 
-pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw::NavigationPage {
+// TODO(phase-2): split process manager page into submodules
+#[allow(clippy::too_many_lines)]
+pub fn build(token: &tokio_util::sync::CancellationToken, lang: Language) -> adw::NavigationPage {
     ensure_process_style();
 
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -408,7 +411,7 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
             if let (Some(total), Some(avail)) = (m.mem_total, m.mem_available) {
                 if total > 0 {
                     let used = total.saturating_sub(avail);
-                    let fraction = used as f64 / total as f64;
+                    let fraction = ratio_f64(used, total);
                     mem_value.set_label(&format!("{:.0}%", fraction * 100.0));
                     mem_sub.set_label(&format_memory_overview(&m, lang));
                     mem_badge.set_label(usage_level_label(lang, fraction, 0.85, 0.70));
@@ -429,7 +432,7 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
             match m.swap_total {
                 Some(total) if total > 0 => {
                     let used = m.swap_used().unwrap_or(0);
-                    let fraction = used as f64 / total as f64;
+                    let fraction = ratio_f64(used, total);
                     swap_value.set_label(&format!("{:.0}%", fraction * 100.0));
                     swap_sub.set_label(&format_swap_overview(&m));
                     swap_badge.set_label(usage_level_label(lang, fraction, 0.50, 0.25));
@@ -523,7 +526,7 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
                     mem_total,
                     lang,
                     render_seq.get(),
-                    render_seq.clone(),
+                    &render_seq,
                     update_summary.clone(),
                 );
             });
@@ -545,7 +548,7 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
                 mem_total,
                 lang,
                 render_seq.get(),
-                render_seq.clone(),
+                &render_seq,
                 update_summary.clone(),
             );
         }
@@ -701,7 +704,7 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
             }
 
             pending_signal.set(TerminateSignal::Term);
-            *pending_targets.borrow_mut() = targets.clone();
+            pending_targets.borrow_mut().clone_from(&targets);
 
             rebuild_list();
             update_summary();
@@ -776,7 +779,7 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
                 return;
             }
             pending_signal.set(TerminateSignal::Term);
-            *pending_targets.borrow_mut() = targets.clone();
+            pending_targets.borrow_mut().clone_from(&targets);
             confirm_label.set_label(&confirm_text(&targets, TerminateSignal::Term, lang));
             confirm_revealer.set_reveal_child(true);
         }
@@ -798,7 +801,7 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
                 return;
             }
             pending_signal.set(TerminateSignal::Kill);
-            *pending_targets.borrow_mut() = targets.clone();
+            pending_targets.borrow_mut().clone_from(&targets);
             confirm_label.set_label(&confirm_text(&targets, TerminateSignal::Kill, lang));
             confirm_revealer.set_reveal_child(true);
         }
@@ -900,15 +903,15 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
                             scope_toggle.set_sensitive(true);
                             progress_badge.set_label(pick(lang, "执行完成", "Done"));
 
-                            if !removed_pids.is_empty() {
+                            if removed_pids.is_empty() {
+                                update_summary();
+                            } else {
                                 let removed: HashSet<u32> = removed_pids.into_iter().collect();
                                 processes_state
                                     .borrow_mut()
                                     .retain(|p| !removed.contains(&p.pid));
                                 selection_state.borrow_mut().retain(|pid| !removed.contains(pid));
                                 rebuild_list();
-                                update_summary();
-                            } else {
                                 update_summary();
                             }
 
@@ -1238,6 +1241,8 @@ fn create_process_list_box() -> gtk::ListBox {
     list
 }
 
+// TODO(phase-2): group process list render params into a state struct
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn render_process_list(
     scrolled: &gtk::ScrolledWindow,
     list_holder: &Rc<RefCell<gtk::ListBox>>,
@@ -1250,7 +1255,7 @@ fn render_process_list(
     mem_total: Option<u64>,
     lang: Language,
     expected_seq: u64,
-    render_seq: Rc<Cell<u64>>,
+    render_seq: &Rc<Cell<u64>>,
     update_summary: Rc<dyn Fn()>,
 ) {
     let next_list = create_process_list_box();
@@ -1334,7 +1339,7 @@ fn render_process_list(
 
             let share_text = match (mem_total, p.rss_bytes) {
                 (Some(total), Some(rss)) if total > 0 => {
-                    let pct = rss as f64 * 100.0 / total as f64;
+                    let pct = percent_f64(rss, total);
                     if pct < 0.1 {
                         "<0.1%".to_string()
                     } else {
@@ -1359,7 +1364,7 @@ fn render_process_list(
             let usage_bar = gtk::ProgressBar::new();
             usage_bar.add_css_class("pm-usage-bar");
             let fraction = match (p.rss_bytes, max_rss) {
-                (Some(rss), max) if max > 0 => (rss as f64 / max as f64).clamp(0.0, 1.0),
+                (Some(rss), max) if max > 0 => ratio_f64(rss, max).clamp(0.0, 1.0),
                 _ => 0.0,
             };
             set_pm_usage_bar(&usage_bar, fraction, 0.66, 0.33);
@@ -1419,7 +1424,7 @@ fn matches_query(p: &ProcessInfo, query: &str) -> bool {
 
 fn process_subtitle(p: &ProcessInfo, allowed: bool, lang: Language) -> String {
     let hint = if allowed {
-        "".to_string()
+        String::new()
     } else if p.pid == process_manager::self_pid() {
         pick(lang, "不可结束自身进程", "Cannot terminate self").to_string()
     } else {
@@ -1429,24 +1434,19 @@ fn process_subtitle(p: &ProcessInfo, allowed: bool, lang: Language) -> String {
     let cmd = p
         .cmdline
         .as_deref()
-        .map(|v| compact_text(v, 96))
-        .unwrap_or_else(|| "-".into());
+        .map_or_else(|| "-".into(), |v| compact_text(v, 96));
 
-    match (lang, hint.is_empty()) {
-        (Language::ZhCn, true) => cmd,
-        (Language::ZhCn, false) => format!("{hint} · {cmd}"),
-        (Language::En, true) => cmd,
-        (Language::En, false) => format!("{hint} · {cmd}"),
+    if hint.is_empty() {
+        cmd
+    } else {
+        format!("{hint} · {cmd}")
     }
 }
 
 fn format_memory_overview(m: &process_manager::MemorySnapshot, lang: Language) -> String {
-    let used = m.mem_used().map(format_size).unwrap_or_else(|| "-".into());
-    let total = m.mem_total.map(format_size).unwrap_or_else(|| "-".into());
-    let avail = m
-        .mem_available
-        .map(format_size)
-        .unwrap_or_else(|| "-".into());
+    let used = m.mem_used().map_or_else(|| "-".into(), format_size);
+    let total = m.mem_total.map_or_else(|| "-".into(), format_size);
+    let avail = m.mem_available.map_or_else(|| "-".into(), format_size);
 
     match lang {
         Language::ZhCn => format!("{used} / {total} · 可用 {avail}"),
@@ -1455,8 +1455,8 @@ fn format_memory_overview(m: &process_manager::MemorySnapshot, lang: Language) -
 }
 
 fn format_swap_overview(m: &process_manager::MemorySnapshot) -> String {
-    let used = m.swap_used().map(format_size).unwrap_or_else(|| "-".into());
-    let total = m.swap_total.map(format_size).unwrap_or_else(|| "-".into());
+    let used = m.swap_used().map_or_else(|| "-".into(), format_size);
+    let total = m.swap_total.map_or_else(|| "-".into(), format_size);
     format!("{used} / {total}")
 }
 
@@ -1473,22 +1473,6 @@ fn compact_text(s: &str, max_chars: usize) -> String {
     }
     out.push('…');
     out
-}
-
-fn format_size(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = 1024 * KB;
-    const GB: u64 = 1024 * MB;
-
-    if bytes >= GB {
-        format!("{:.1} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.1} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.0} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{bytes} B")
-    }
 }
 
 #[cfg(test)]

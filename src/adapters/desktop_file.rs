@@ -1,20 +1,20 @@
 use std::collections::HashMap;
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use freedesktop_desktop_entry::DesktopEntry;
 use walkdir::WalkDir;
 
-use crate::adapters::util::*;
+use crate::adapters::util::{command_exists, elapsed_ms, file_size_if_regular, resolve_path};
 use crate::adapters::PackageAdapter;
 use crate::models::{detect_install_method, make_canonical_id, AdapterResult, Package};
 use crate::subprocess::run_command;
+use crate::util::{extract_env_assignment, extract_exec_path, parse_dpkg_owner};
 
 pub struct DesktopFileAdapter;
 
 impl PackageAdapter for DesktopFileAdapter {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "desktop-file"
     }
 
@@ -22,126 +22,125 @@ impl PackageAdapter for DesktopFileAdapter {
         true
     }
 
-    fn list_packages(&self) -> impl Future<Output = AdapterResult<Package>> + Send {
-        async move {
-            let started = Instant::now();
-            let mut items = Vec::new();
-            let mut warnings = Vec::new();
-            let mut resolve_cache: HashMap<String, Option<String>> = HashMap::new();
-            let mut dpkg_owner_cache: HashMap<String, Option<String>> = HashMap::new();
+    // TODO(phase-2): split desktop entry scanning helper
+    #[allow(clippy::too_many_lines)]
+    async fn list_packages(&self) -> AdapterResult<Package> {
+        let started = Instant::now();
+        let mut items = Vec::new();
+        let mut warnings = Vec::new();
+        let mut resolve_cache: HashMap<String, Option<String>> = HashMap::new();
+        let mut dpkg_owner_cache: HashMap<String, Option<String>> = HashMap::new();
 
-            for dir in desktop_dirs() {
-                if !dir.exists() {
+        for dir in desktop_dirs() {
+            if !dir.exists() {
+                continue;
+            }
+
+            for entry in WalkDir::new(&dir).follow_links(false).into_iter().flatten() {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let path = entry.path();
+                let is_desktop = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("desktop"));
+                if !is_desktop {
                     continue;
                 }
 
-                for entry in WalkDir::new(&dir).follow_links(false).into_iter().flatten() {
-                    if !entry.file_type().is_file() {
+                let de = match DesktopEntry::from_path(path, None::<&[&str]>) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        warnings.push(format!(
+                            "desktop-file: failed to parse {}: {e}",
+                            path.display()
+                        ));
                         continue;
                     }
-                    let path = entry.path();
-                    let is_desktop = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("desktop"));
-                    if !is_desktop {
-                        continue;
-                    }
+                };
 
-                    let de = match DesktopEntry::from_path(path, None::<&[&str]>) {
-                        Ok(e) => e,
-                        Err(e) => {
-                            warnings.push(format!(
-                                "desktop-file: failed to parse {}: {e}",
-                                path.display()
-                            ));
-                            continue;
-                        }
-                    };
-
-                    if de.no_display() || de.hidden() {
-                        continue;
-                    }
-
-                    let exec_raw = de.exec().unwrap_or_default();
-                    let exec_path = extract_exec_path(exec_raw);
-                    let resolved_exec_path =
-                        resolve_exec_path(exec_path.clone(), &mut resolve_cache).await;
-                    let install_method =
-                        detect_install_method_for_desktop(exec_raw, resolved_exec_path.as_deref());
-                    let source = source_from_install_method(install_method);
-
-                    let fallback = path
-                        .file_stem()
-                        .and_then(|v| v.to_str())
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or("unknown")
-                        .to_string();
-
-                    let mut key =
-                        exec_basename(exec_path.as_deref()).unwrap_or_else(|| fallback.clone());
-                    if install_method == "flatpak" {
-                        if let Some(app_id) = extract_flatpak_app_id(exec_raw) {
-                            key = app_id;
-                        }
-                    }
-                    if install_method == "wine" {
-                        if let Some(wine_target_key) = extract_wine_target_key(exec_raw) {
-                            key = wine_target_key;
-                        }
-                    }
-                    if install_method == "apt" {
-                        if let Some(owner) =
-                            resolve_dpkg_owner(resolved_exec_path.as_deref(), &mut dpkg_owner_cache)
-                                .await
-                        {
-                            key = owner;
-                        }
-                    }
-
-                    let name = de
-                        .name::<&str>(&[])
-                        .map(|v| v.into_owned())
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or_else(|| fallback.clone());
-
-                    let description = de
-                        .comment::<&str>(&[])
-                        .map(|v| v.into_owned())
-                        .unwrap_or_default();
-
-                    let desktop_file_path = path.to_string_lossy().into_owned();
-
-                    items.push(Package {
-                        canonical_id: make_canonical_id(source, &key),
-                        name,
-                        version: String::new(),
-                        source: source.to_string(),
-                        install_method: install_method.to_string(),
-                        install_path: resolved_exec_path
-                            .clone()
-                            .or_else(|| Some(path.to_string_lossy().into_owned())),
-                        uninstall_command: uninstall_hint(
-                            install_method,
-                            &key,
-                            resolved_exec_path.as_deref(),
-                            exec_raw,
-                            Some(&desktop_file_path),
-                        ),
-                        size: resolved_exec_path.as_deref().and_then(file_size_if_regular),
-                        description,
-                        icon_name: de.icon().map(ToString::to_string),
-                        desktop_file: Some(desktop_file_path),
-                    });
+                if de.no_display() || de.hidden() {
+                    continue;
                 }
-            }
 
-            AdapterResult {
-                items,
-                warnings,
-                duration_ms: elapsed_ms(&started),
-                timestamp: now_timestamp(),
+                let exec_raw = de.exec().unwrap_or_default();
+                let exec_path = extract_exec_path(exec_raw);
+                let resolved_exec_path =
+                    resolve_exec_path(exec_path.clone(), &mut resolve_cache).await;
+                let install_method =
+                    detect_install_method_for_desktop(exec_raw, resolved_exec_path.as_deref());
+                let source = source_from_install_method(install_method);
+
+                let fallback = path
+                    .file_stem()
+                    .and_then(|v| v.to_str())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("unknown")
+                    .to_string();
+
+                let mut key =
+                    exec_basename(exec_path.as_deref()).unwrap_or_else(|| fallback.clone());
+                if install_method == "flatpak" {
+                    if let Some(app_id) = extract_flatpak_app_id(exec_raw) {
+                        key = app_id;
+                    }
+                }
+                if install_method == "wine" {
+                    if let Some(wine_target_key) = extract_wine_target_key(exec_raw) {
+                        key = wine_target_key;
+                    }
+                }
+                if install_method == "apt" {
+                    if let Some(owner) =
+                        resolve_dpkg_owner(resolved_exec_path.as_deref(), &mut dpkg_owner_cache)
+                            .await
+                    {
+                        key = owner;
+                    }
+                }
+
+                let name = de
+                    .name::<&str>(&[])
+                    .map(std::borrow::Cow::into_owned)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| fallback.clone());
+
+                let description = de
+                    .comment::<&str>(&[])
+                    .map(std::borrow::Cow::into_owned)
+                    .unwrap_or_default();
+
+                let desktop_file_path = path.to_string_lossy().into_owned();
+
+                items.push(Package {
+                    canonical_id: make_canonical_id(source, &key),
+                    name,
+                    version: String::new(),
+                    source: source.to_string(),
+                    install_method: install_method.to_string(),
+                    install_path: resolved_exec_path
+                        .clone()
+                        .or_else(|| Some(path.to_string_lossy().into_owned())),
+                    uninstall_command: uninstall_hint(
+                        install_method,
+                        &key,
+                        resolved_exec_path.as_deref(),
+                        exec_raw,
+                        Some(&desktop_file_path),
+                    ),
+                    size: resolved_exec_path.as_deref().and_then(file_size_if_regular),
+                    description,
+                    icon_name: de.icon().map(ToString::to_string),
+                    desktop_file: Some(desktop_file_path),
+                });
             }
+        }
+
+        AdapterResult {
+            items,
+            warnings,
+            duration_ms: elapsed_ms(&started),
         }
     }
 }
@@ -156,19 +155,6 @@ fn desktop_dirs() -> Vec<PathBuf> {
     }
     dirs.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
     dirs
-}
-
-fn extract_exec_path(exec: &str) -> Option<String> {
-    let mut tokens = exec.split_whitespace();
-    let mut candidate = tokens.next()?;
-    if candidate == "env" || candidate.contains('=') {
-        candidate = tokens.find(|t| !t.contains('=') && !t.starts_with('%'))?;
-    }
-    let cleaned = candidate.trim_matches('"').trim_matches('\'');
-    if cleaned.is_empty() || cleaned.starts_with('%') {
-        return None;
-    }
-    Some(cleaned.to_string())
 }
 
 fn detect_install_method_for_desktop(exec_raw: &str, exec_path: Option<&str>) -> &'static str {
@@ -230,13 +216,13 @@ fn uninstall_hint(
     desktop_file: Option<&str>,
 ) -> Option<String> {
     match install_method {
-        "apt" => Some(format!("sudo apt remove {}", key)),
-        "snap" => Some(format!("sudo snap remove {}", key)),
-        "flatpak" => Some(format!("flatpak uninstall {}", key)),
-        "npm" => Some(format!("npm uninstall -g {}", key)),
-        "cargo" => Some(format!("cargo uninstall {}", key)),
-        "uv" => Some(format!("uv tool uninstall {}", key)),
-        "pipx" => Some(format!("pipx uninstall {}", key)),
+        "apt" => Some(format!("sudo apt remove {key}")),
+        "snap" => Some(format!("sudo snap remove {key}")),
+        "flatpak" => Some(format!("flatpak uninstall {key}")),
+        "npm" => Some(format!("npm uninstall -g {key}")),
+        "cargo" => Some(format!("cargo uninstall {key}")),
+        "uv" => Some(format!("uv tool uninstall {key}")),
+        "pipx" => Some(format!("pipx uninstall {key}")),
         "steam" => Some(build_steam_uninstall_command(exec_raw)),
         "wine" => Some(build_wine_uninstall_command(exec_raw)),
         "appimage" => exec_path.map(|p| build_manual_uninstall_command(Some(p), desktop_file, key)),
@@ -274,7 +260,7 @@ fn extract_steam_game_id(exec_raw: &str) -> Option<String> {
         let Some(rest) = token.strip_prefix("steam://rungameid/") else {
             continue;
         };
-        let game_id: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let game_id: String = rest.chars().take_while(char::is_ascii_digit).collect();
         if !game_id.is_empty() {
             return Some(game_id);
         }
@@ -395,21 +381,19 @@ fn extract_wine_target_exec(exec_raw: &str) -> Option<String> {
         .collect();
 
     for (index, token) in args.iter().enumerate() {
-        if !token.contains("\\") && !token.contains(':') {
+        if !token.contains('\\') && !token.contains(':') {
             continue;
         }
 
         let mut combined = (*token).to_string();
-        let lower = combined.to_ascii_lowercase();
-        if lower.ends_with(".exe") || lower.ends_with(".msi") {
+        if has_windows_exec_extension(&combined) {
             return Some(combined);
         }
 
         for suffix in args.iter().skip(index + 1) {
             combined.push(' ');
             combined.push_str(suffix);
-            let lower = combined.to_ascii_lowercase();
-            if lower.ends_with(".exe") || lower.ends_with(".msi") {
+            if has_windows_exec_extension(&combined) {
                 return Some(combined);
             }
         }
@@ -417,11 +401,14 @@ fn extract_wine_target_exec(exec_raw: &str) -> Option<String> {
 
     args.iter()
         .rev()
-        .find(|token| {
-            let lower = token.to_ascii_lowercase();
-            lower.ends_with(".exe") || lower.ends_with(".msi")
-        })
+        .find(|token| has_windows_exec_extension(token))
         .map(|token| (*token).to_string())
+}
+
+fn has_windows_exec_extension(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("msi"))
 }
 
 fn extract_wine_target_key(exec_raw: &str) -> Option<String> {
@@ -433,14 +420,6 @@ fn extract_wine_target_key(exec_raw: &str) -> Option<String> {
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(ToString::to_string)
-}
-
-fn extract_env_assignment(exec_raw: &str, key: &str) -> Option<String> {
-    let prefix = format!("{key}=");
-    exec_raw
-        .split_whitespace()
-        .map(|token| token.trim_matches('"').trim_matches('\''))
-        .find_map(|token| token.strip_prefix(&prefix).map(ToString::to_string))
 }
 
 fn shell_quote_single(text: &str) -> String {
@@ -460,7 +439,7 @@ fn build_wine_uninstall_command(exec_raw: &str) -> String {
             prefix_part
         )
     } else {
-        format!("{}wine uninstaller", prefix_part)
+        format!("{prefix_part}wine uninstaller")
     }
 }
 
@@ -484,20 +463,6 @@ async fn resolve_dpkg_owner(
 
     cache.insert(path.to_string(), owner.clone());
     owner
-}
-
-fn parse_dpkg_owner(stdout: &str) -> Option<String> {
-    let line = stdout
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && line.contains(": "))?;
-    let (owners, _) = line.split_once(": ")?;
-    let owner = owners.split(',').next()?.trim();
-    if owner.is_empty() {
-        None
-    } else {
-        Some(owner.to_string())
-    }
 }
 
 async fn resolve_exec_path(

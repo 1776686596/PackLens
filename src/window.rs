@@ -7,7 +7,9 @@ use std::rc::Rc;
 use crate::i18n::{pick, Language};
 
 mod imp {
-    use super::*;
+    use adw::prelude::*;
+    use adw::subclass::prelude::*;
+    use gtk::glib;
 
     pub struct Window {
         pub main_paned: gtk::Paned,
@@ -61,6 +63,7 @@ impl Window {
         glib::Object::builder().property("application", app).build()
     }
 
+    #[allow(clippy::too_many_lines)]
     fn setup_ui(&self) {
         let imp = self.imp();
 
@@ -135,16 +138,17 @@ impl Window {
 
         let scan_token = Rc::new(RefCell::new(None::<tokio_util::sync::CancellationToken>));
 
-        apply_language(
-            self,
-            lang_state.get(),
-            &lang_label,
-            &window_title,
-            &imp.sidebar_list,
-            &nav_rows,
-            &imp.content_stack,
-            &scan_token,
-        );
+        let ui_refs = WindowUiRefs {
+            window: self.clone(),
+            lang_label,
+            window_title,
+            sidebar_list: imp.sidebar_list.clone(),
+            nav_rows,
+            content_stack: imp.content_stack.clone(),
+            scan_token: scan_token.clone(),
+        };
+
+        apply_language(&ui_refs, lang_state.get());
 
         let stack = imp.content_stack.clone();
         imp.sidebar_list.connect_row_selected(move |_, row| {
@@ -172,13 +176,6 @@ impl Window {
         });
 
         lang_selector.connect_selected_notify({
-            let window = self.clone();
-            let lang_label = lang_label.clone();
-            let window_title = window_title.clone();
-            let sidebar_list = imp.sidebar_list.clone();
-            let nav_rows = nav_rows.clone();
-            let content_stack = imp.content_stack.clone();
-            let scan_token = scan_token.clone();
             let lang_state = lang_state.clone();
 
             move |dropdown| {
@@ -187,16 +184,7 @@ impl Window {
                     return;
                 }
                 lang_state.set(lang);
-                apply_language(
-                    &window,
-                    lang,
-                    &lang_label,
-                    &window_title,
-                    &sidebar_list,
-                    &nav_rows,
-                    &content_stack,
-                    &scan_token,
-                );
+                apply_language(&ui_refs, lang);
             }
         });
 
@@ -206,20 +194,21 @@ impl Window {
     }
 }
 
-fn apply_language(
-    window: &Window,
-    lang: Language,
-    lang_label: &gtk::Label,
-    window_title: &gtk::Label,
-    sidebar_list: &gtk::ListBox,
-    nav_rows: &[gtk::Label],
-    content_stack: &gtk::Stack,
-    scan_token: &Rc<RefCell<Option<tokio_util::sync::CancellationToken>>>,
-) {
+struct WindowUiRefs {
+    window: Window,
+    lang_label: gtk::Label,
+    window_title: gtk::Label,
+    sidebar_list: gtk::ListBox,
+    nav_rows: Vec<gtk::Label>,
+    content_stack: gtk::Stack,
+    scan_token: Rc<RefCell<Option<tokio_util::sync::CancellationToken>>>,
+}
+
+fn apply_language(ui: &WindowUiRefs, lang: Language) {
     let title = "PackLens";
-    window.set_title(Some(title));
-    window_title.set_label(title);
-    lang_label.set_label(pick(lang, "语言", "Language"));
+    ui.window.set_title(Some(title));
+    ui.window_title.set_label(title);
+    ui.lang_label.set_label(pick(lang, "语言", "Language"));
 
     let nav_titles = match lang {
         Language::ZhCn => ["软件全景", "开发环境", "磁盘分析", "清理助手", "进程管理"],
@@ -232,44 +221,34 @@ fn apply_language(
         ],
     };
 
-    for (label, title) in nav_rows.iter().zip(nav_titles) {
+    for (label, title) in ui.nav_rows.iter().zip(nav_titles) {
         label.set_label(title);
     }
 
-    if let Some(token) = scan_token.borrow_mut().take() {
+    if let Some(token) = ui.scan_token.borrow_mut().take() {
         token.cancel();
     }
 
-    if let Some(child) = content_stack.child_by_name("panorama") {
-        content_stack.remove(&child);
-    }
-    if let Some(child) = content_stack.child_by_name("devenv") {
-        content_stack.remove(&child);
-    }
-    if let Some(child) = content_stack.child_by_name("disk") {
-        content_stack.remove(&child);
-    }
-    if let Some(child) = content_stack.child_by_name("cleanup") {
-        content_stack.remove(&child);
-    }
-    if let Some(child) = content_stack.child_by_name("process") {
-        content_stack.remove(&child);
+    for name in ["panorama", "devenv", "disk", "cleanup", "process"] {
+        if let Some(child) = ui.content_stack.child_by_name(name) {
+            ui.content_stack.remove(&child);
+        }
     }
 
     let token = tokio_util::sync::CancellationToken::new();
-    let panorama = crate::ui::panorama::build(token.clone(), lang);
-    let devenv = crate::ui::devenv::build(token.clone(), lang);
-    let disk = crate::ui::disk::build(token.clone(), lang);
-    let cleanup = crate::ui::cleanup::build(token.clone(), lang);
-    let process = crate::ui::process_manager::build(token.clone(), lang);
-    content_stack.add_named(&panorama, Some("panorama"));
-    content_stack.add_named(&devenv, Some("devenv"));
-    content_stack.add_named(&disk, Some("disk"));
-    content_stack.add_named(&cleanup, Some("cleanup"));
-    content_stack.add_named(&process, Some("process"));
-    *scan_token.borrow_mut() = Some(token);
+    let panorama = crate::ui::panorama::build(&token, lang);
+    let devenv = crate::ui::devenv::build(&token, lang);
+    let disk = crate::ui::disk::build(&token, lang);
+    let cleanup = crate::ui::cleanup::build(&token, lang);
+    let process = crate::ui::process_manager::build(&token, lang);
+    ui.content_stack.add_named(&panorama, Some("panorama"));
+    ui.content_stack.add_named(&devenv, Some("devenv"));
+    ui.content_stack.add_named(&disk, Some("disk"));
+    ui.content_stack.add_named(&cleanup, Some("cleanup"));
+    ui.content_stack.add_named(&process, Some("process"));
+    *ui.scan_token.borrow_mut() = Some(token);
 
-    if let Some(selected) = sidebar_list.selected_row() {
+    if let Some(selected) = ui.sidebar_list.selected_row() {
         let page_name = match selected.index() {
             0 => "panorama",
             1 => "devenv",
@@ -278,6 +257,6 @@ fn apply_language(
             4 => "process",
             _ => return,
         };
-        content_stack.set_visible_child_name(page_name);
+        ui.content_stack.set_visible_child_name(page_name);
     }
 }

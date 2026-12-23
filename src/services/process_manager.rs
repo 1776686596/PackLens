@@ -5,8 +5,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use freedesktop_desktop_entry::DesktopEntry;
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 use walkdir::WalkDir;
+
+use crate::util::{extract_exec_path, resolve_in_path};
 
 #[derive(Clone, Debug, Default)]
 pub struct MemorySnapshot {
@@ -140,23 +142,6 @@ pub fn can_terminate(current_uid: u32, self_pid: u32, info: &ProcessInfo) -> boo
     info.pid != self_pid && info.uid == current_uid
 }
 
-pub fn terminate_process(
-    pid: u32,
-    signal: TerminateSignal,
-    current_uid: u32,
-    self_pid: u32,
-) -> Result<(), TerminateError> {
-    terminate_process_checked(
-        ProcessIdentity {
-            pid,
-            start_time_ticks: None,
-        },
-        signal,
-        current_uid,
-        self_pid,
-    )
-}
-
 pub fn terminate_process_checked(
     target: ProcessIdentity,
     signal: TerminateSignal,
@@ -186,9 +171,14 @@ pub fn terminate_process_checked(
     };
 
     #[cfg(unix)]
-    unsafe {
-        if libc::kill(pid as i32, sig) == 0 {
-            return Ok(());
+    {
+        let Ok(raw_pid) = i32::try_from(pid) else {
+            return Err(TerminateError::NotFound);
+        };
+        unsafe {
+            if libc::kill(raw_pid, sig) == 0 {
+                return Ok(());
+            }
         }
     }
     #[cfg(not(unix))]
@@ -271,7 +261,9 @@ fn scan_processes(token: &tokio_util::sync::CancellationToken) -> Vec<ProcessInf
             continue;
         };
 
-        let cmdline = read_cmdline(pid).ok().and_then(normalize_cmdline);
+        let cmdline = read_cmdline(pid)
+            .ok()
+            .and_then(|raw| normalize_cmdline(&raw));
         let exe = read_exe_path(pid);
         let start_time_ticks = read_process_start_time(pid);
         let icon_name = resolve_process_icon_name(
@@ -352,11 +344,11 @@ fn read_cmdline(pid: u32) -> std::io::Result<Vec<u8>> {
     fs::read(proc_cmdline_path(pid))
 }
 
-fn normalize_cmdline(raw: Vec<u8>) -> Option<String> {
+fn normalize_cmdline(raw: &[u8]) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
-    let mut s = String::from_utf8_lossy(&raw).into_owned();
+    let mut s = String::from_utf8_lossy(raw).into_owned();
     s = s.replace('\0', " ");
     let trimmed = s.trim().to_string();
     if trimmed.is_empty() {
@@ -429,7 +421,7 @@ struct ProcessIconIndex {
     chrome_app_icon_by_id: HashMap<String, String>,
 }
 
-static PROCESS_ICON_INDEX: Lazy<ProcessIconIndex> = Lazy::new(build_process_icon_index);
+static PROCESS_ICON_INDEX: LazyLock<ProcessIconIndex> = LazyLock::new(build_process_icon_index);
 
 fn build_process_icon_index() -> ProcessIconIndex {
     let mut index = ProcessIconIndex::default();
@@ -455,9 +447,8 @@ fn build_process_icon_index() -> ProcessIconIndex {
                 continue;
             }
 
-            let de = match DesktopEntry::from_path(path, None::<&[&str]>) {
-                Ok(e) => e,
-                Err(_) => continue,
+            let Ok(de) = DesktopEntry::from_path(path, None::<&[&str]>) else {
+                continue;
             };
             if de.no_display() || de.hidden() {
                 continue;
@@ -613,26 +604,13 @@ fn basename_key(path_or_name: &str) -> Option<String> {
     }
 }
 
-fn extract_exec_path(exec: &str) -> Option<String> {
-    let mut tokens = exec.split_whitespace();
-    let mut candidate = tokens.next()?;
-    if candidate == "env" || candidate.contains('=') {
-        candidate = tokens.find(|t| !t.contains('=') && !t.starts_with('%'))?;
-    }
-    let cleaned = candidate.trim_matches('"').trim_matches('\'');
-    if cleaned.is_empty() || cleaned.starts_with('%') {
-        return None;
-    }
-    Some(cleaned.to_string())
-}
-
 fn extract_chrome_app_id(raw: &str) -> Option<String> {
     // 常见形式：--app-id=anajjmnhfmakkamckgeopokbjfkinihm
     if let Some(pos) = raw.find("--app-id=") {
         let tail = &raw[pos + "--app-id=".len()..];
         let id: String = tail
             .chars()
-            .take_while(|ch| ch.is_ascii_alphanumeric())
+            .take_while(char::is_ascii_alphanumeric)
             .collect();
         return normalize_chrome_app_id(&id);
     }
@@ -643,7 +621,7 @@ fn extract_chrome_app_id(raw: &str) -> Option<String> {
         let tail = tail.trim_start();
         let id: String = tail
             .chars()
-            .take_while(|ch| ch.is_ascii_alphanumeric())
+            .take_while(char::is_ascii_alphanumeric)
             .collect();
         return normalize_chrome_app_id(&id);
     }
@@ -681,17 +659,6 @@ fn resolve_exec_token_to_path(
 
     cache.insert(exec_token.to_string(), resolved.clone());
     resolved
-}
-
-fn resolve_in_path(binary: &str) -> Option<PathBuf> {
-    let path_var = std::env::var("PATH").ok()?;
-    for dir in path_var.split(':').map(str::trim).filter(|d| !d.is_empty()) {
-        let candidate = Path::new(dir).join(binary);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 fn wrapper_target_paths(
@@ -967,13 +934,13 @@ mod tests {
 
     #[test]
     fn parse_meminfo_extracts_fields() {
-        let raw = r#"
+        let raw = r"
 MemTotal:       16384256 kB
 MemFree:         1000000 kB
 MemAvailable:    8000000 kB
 SwapTotal:       2097148 kB
 SwapFree:        1048574 kB
-"#;
+";
         let s = parse_meminfo(raw);
         assert_eq!(s.mem_total, Some(16_384_256u64 * 1024));
         assert_eq!(s.mem_available, Some(8_000_000u64 * 1024));
@@ -985,13 +952,13 @@ SwapFree:        1048574 kB
 
     #[test]
     fn parse_status_extracts_name_uid_and_rss() {
-        let raw = r#"
+        let raw = r"
 Name:   bash
 Umask:  0022
 State:  S (sleeping)
 Uid:    1000    1000    1000    1000
 VmRSS:    12345 kB
-"#;
+";
         let s = parse_status(raw).expect("status");
         assert_eq!(s.name, "bash");
         assert_eq!(s.uid, 1000);
@@ -1023,7 +990,7 @@ VmRSS:    12345 kB
     #[test]
     fn normalize_cmdline_splits_nul() {
         let raw = b"/usr/bin/python3\0-m\0http.server\0".to_vec();
-        let s = normalize_cmdline(raw).expect("cmdline");
+        let s = normalize_cmdline(&raw).expect("cmdline");
         assert_eq!(s, "/usr/bin/python3 -m http.server");
     }
 

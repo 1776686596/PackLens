@@ -9,11 +9,17 @@ use std::sync::Once;
 use crate::i18n::{pick, Language};
 use crate::runtime;
 use crate::services::disk;
+use crate::ui::common::open_path_in_file_manager;
+use crate::util::{
+    display_name, format_duration_ms, format_size, normalize_path, percent_f64, ratio_f64,
+};
+
+type RenderCallbackCell = Rc<RefCell<Option<Box<dyn Fn()>>>>;
 
 static SCAN_SEQ: AtomicU64 = AtomicU64::new(1);
 static DISK_STYLE_ONCE: Once = Once::new();
 
-const DISK_PAGE_CSS: &str = r#"
+const DISK_PAGE_CSS: &str = r"
 .disk-toolbar {
   padding: 8px 10px;
   border-radius: 12px;
@@ -84,7 +90,7 @@ const DISK_PAGE_CSS: &str = r#"
   min-height: 6px;
   border-radius: 999px;
 }
-"#;
+";
 
 #[derive(Clone)]
 struct TreemapTile {
@@ -113,7 +119,9 @@ enum EntrySort {
     NameDesc,
 }
 
-pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw::NavigationPage {
+// TODO(phase-2): split disk page into tree, treemap, and details submodules
+#[allow(clippy::too_many_lines)]
+pub fn build(token: &tokio_util::sync::CancellationToken, lang: Language) -> adw::NavigationPage {
     ensure_disk_style();
 
     let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -395,13 +403,13 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
             let total_width = paned
                 .ancestor(gtk::Paned::static_type())
                 .and_then(|widget| widget.downcast::<gtk::Paned>().ok())
-                .map(|outer| outer.width())
-                .unwrap_or(disk_width);
+                .map_or(disk_width, |outer| outer.width());
             if total_width <= 0 {
                 return;
             }
 
-            let mut min_pos = (((total_width as i64) * 2 + 2) / 3) as i32;
+            let mut min_pos =
+                i32::try_from((i64::from(total_width) * 2 + 2) / 3).unwrap_or(i32::MAX);
             // 防止把右侧明细栏挤到不可见（极窄窗口时无法满足 2/3 约束）。
             let max_pos = disk_width.saturating_sub(1);
             min_pos = min_pos.clamp(0, max_pos);
@@ -479,7 +487,7 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
             let label_priority = priority_label_paths(&tiles, 10);
             let hovered = hover_path_state.borrow().clone();
 
-            *rects_state.borrow_mut() = tiles.clone();
+            rects_state.borrow_mut().clone_from(&tiles);
 
             cr.set_source_rgba(0.0, 0.0, 0.0, 0.05);
             cr.rectangle(0.0, 0.0, f64::from(width), f64::from(height));
@@ -521,7 +529,7 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
 
     let current_root = Rc::new(RefCell::new(String::from("/")));
     let dataset_state: Rc<RefCell<Option<DiskDataset>>> = Rc::new(RefCell::new(None));
-    let render_cell: Rc<RefCell<Option<Box<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    let render_cell: RenderCallbackCell = Rc::new(RefCell::new(None));
     let active_scan_id = Rc::new(RefCell::new(0u64));
     let scan_task_token = Rc::new(RefCell::new(None::<tokio_util::sync::CancellationToken>));
     treemap_area.set_has_tooltip(true);
@@ -699,7 +707,7 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
                     let current_root = current_root.clone();
                     let render_cell_ref = render_cell_ref.clone();
                     btn.connect_clicked(move |_| {
-                        *current_root.borrow_mut() = target.clone();
+                        current_root.borrow_mut().clone_from(&target);
                         if let Some(render) = &*render_cell_ref.borrow() {
                             render();
                         }
@@ -774,7 +782,9 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
                 children.len()
             ));
 
-            *visible_children_state.borrow_mut() = filtered_children.clone();
+            visible_children_state
+                .borrow_mut()
+                .clone_from(&filtered_children);
             treemap_area.queue_draw();
 
             if filtered_children.is_empty() {
@@ -814,11 +824,7 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
                 } else {
                     "text-x-generic-symbolic"
                 };
-                let share = if shown_size > 0 {
-                    item.size as f64 * 100.0 / shown_size as f64
-                } else {
-                    0.0
-                };
+                let share = percent_f64(item.size, shown_size);
 
                 let row = adw::ActionRow::builder()
                     .title(glib::markup_escape_text(&format!(
@@ -865,7 +871,7 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
                     let current_root = current_root.clone();
                     let render_cell_ref = render_cell_ref.clone();
                     row.connect_activated(move |_| {
-                        *current_root.borrow_mut() = path.clone();
+                        current_root.borrow_mut().clone_from(&path);
                         if let Some(render) = &*render_cell_ref.borrow() {
                             render();
                         }
@@ -1281,8 +1287,7 @@ fn collect_children(
             .map(|root_path| {
                 let size = children_map
                     .get(root_path)
-                    .map(|children| children.iter().map(|item| item.size).sum())
-                    .unwrap_or(0);
+                    .map_or(0, |children| children.iter().map(|item| item.size).sum());
 
                 let name = root_labels
                     .get(root_path)
@@ -1343,10 +1348,10 @@ fn collect_virtual_children(
     let mut out: Vec<disk::FolderUsage> = child_paths
         .into_iter()
         .map(|child_path| {
-            let size = children_map
-                .get(&child_path)
-                .map(|children| children.iter().map(|item| item.size).sum())
-                .unwrap_or_else(|| infer_virtual_size(children_map, roots, &child_path));
+            let size = children_map.get(&child_path).map_or_else(
+                || infer_virtual_size(children_map, roots, &child_path),
+                |children| children.iter().map(|item| item.size).sum(),
+            );
 
             disk::FolderUsage {
                 name: display_name(&child_path),
@@ -1425,8 +1430,7 @@ fn parent_path(path: &str) -> String {
     std::path::Path::new(path)
         .parent()
         .and_then(|v| v.to_str())
-        .map(normalize_path)
-        .unwrap_or_else(|| "/".to_string())
+        .map_or_else(|| "/".to_string(), normalize_path)
 }
 
 fn breadcrumb_segments(path: &str, lang: Language) -> Vec<(String, String)> {
@@ -1592,31 +1596,17 @@ fn layout_treemap(
 
     let total: u64 = items.iter().map(|item| item.size.max(1)).sum();
     if total == 0 {
-        let each = if w >= h {
-            w / items.len() as f64
-        } else {
-            h / items.len() as f64
-        };
+        #[allow(clippy::cast_precision_loss)]
+        let count_f64 = items.len() as f64;
+        let each = if w >= h { w / count_f64 } else { h / count_f64 };
 
         for (idx, item) in items.iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let offset = each * idx as f64;
             if w >= h {
-                layout_treemap(
-                    std::slice::from_ref(item),
-                    x + each * idx as f64,
-                    y,
-                    each,
-                    h,
-                    out,
-                );
+                layout_treemap(std::slice::from_ref(item), x + offset, y, each, h, out);
             } else {
-                layout_treemap(
-                    std::slice::from_ref(item),
-                    x,
-                    y + each * idx as f64,
-                    w,
-                    each,
-                    out,
-                );
+                layout_treemap(std::slice::from_ref(item), x, y + offset, w, each, out);
             }
         }
         return;
@@ -1643,7 +1633,7 @@ fn layout_treemap(
     }
 
     let first_sum: u64 = first.iter().map(|item| item.size.max(1)).sum();
-    let ratio = first_sum as f64 / total as f64;
+    let ratio = ratio_f64(first_sum, total);
 
     if w >= h {
         let w1 = (w * ratio).clamp(1.0, (w - 1.0).max(1.0));
@@ -1672,6 +1662,7 @@ fn priority_label_paths(tiles: &[TreemapTile], max_count: usize) -> HashSet<Stri
         .collect()
 }
 
+#[allow(clippy::too_many_lines)]
 fn draw_tile_label(
     cr: &gtk::cairo::Context,
     tile: &TreemapTile,
@@ -1679,11 +1670,7 @@ fn draw_tile_label(
     force_compact_label: bool,
 ) {
     let area = tile.w * tile.h;
-    let pct = if total_size > 0 {
-        tile.size as f64 * 100.0 / total_size as f64
-    } else {
-        0.0
-    };
+    let pct = percent_f64(tile.size, total_size);
 
     if tile.w < 34.0 || tile.h < 12.0 {
         return;
@@ -1710,9 +1697,9 @@ fn draw_tile_label(
             gtk::cairo::FontWeight::Bold,
         );
         cr.set_font_size(12.0);
-        let title = fit_label(&tile.name, tile.w - 12.0, 7.0);
+        let heading = fit_label(&tile.name, tile.w - 12.0, 7.0);
         cr.move_to(tile.x + 6.0, tile.y + 15.0);
-        let _ = cr.show_text(&title);
+        let _ = cr.show_text(&heading);
 
         cr.select_font_face(
             "Sans",
@@ -1756,9 +1743,9 @@ fn draw_tile_label(
             gtk::cairo::FontWeight::Bold,
         );
         cr.set_font_size(10.2);
-        let title = fit_label(&tile.name, tile.w - 10.0, 6.5);
+        let heading = fit_label(&tile.name, tile.w - 10.0, 6.5);
         cr.move_to(tile.x + 5.0, tile.y + 13.0);
-        let _ = cr.show_text(&title);
+        let _ = cr.show_text(&heading);
 
         if tile.h >= 36.0 {
             cr.select_font_face(
@@ -1794,29 +1781,41 @@ fn draw_tile_label(
     }
 }
 
-fn rounded_rect(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, radius: f64) {
-    let r = radius.max(0.0).min(w / 2.0).min(h / 2.0);
-    if r <= f64::EPSILON {
-        cr.rectangle(x, y, w, h);
+fn rounded_rect(cr: &gtk::cairo::Context, x: f64, y: f64, width: f64, height: f64, radius: f64) {
+    let corner = radius.max(0.0).min(width / 2.0).min(height / 2.0);
+    if corner <= f64::EPSILON {
+        cr.rectangle(x, y, width, height);
         return;
     }
 
     let two_pi = std::f64::consts::PI * 2.0;
 
     cr.new_sub_path();
-    cr.arc(x + w - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
-    cr.arc(x + w - r, y + h - r, r, 0.0, std::f64::consts::FRAC_PI_2);
     cr.arc(
-        x + r,
-        y + h - r,
-        r,
+        x + width - corner,
+        y + corner,
+        corner,
+        -std::f64::consts::FRAC_PI_2,
+        0.0,
+    );
+    cr.arc(
+        x + width - corner,
+        y + height - corner,
+        corner,
+        0.0,
+        std::f64::consts::FRAC_PI_2,
+    );
+    cr.arc(
+        x + corner,
+        y + height - corner,
+        corner,
         std::f64::consts::FRAC_PI_2,
         std::f64::consts::PI,
     );
     cr.arc(
-        x + r,
-        y + r,
-        r,
+        x + corner,
+        y + corner,
+        corner,
         std::f64::consts::PI,
         two_pi - std::f64::consts::FRAC_PI_2,
     );
@@ -1841,11 +1840,7 @@ fn tile_color(tile: &TreemapTile, total_size: u64) -> (f64, f64, f64) {
         (0.40, 0.37, 0.55),
     ];
 
-    let pct = if total_size > 0 {
-        tile.size as f64 / total_size as f64
-    } else {
-        0.0
-    };
+    let pct = ratio_f64(tile.size, total_size);
 
     let depth = pct.sqrt().clamp(0.10, 0.96);
     let palette = if tile.is_dir {
@@ -1854,7 +1849,7 @@ fn tile_color(tile: &TreemapTile, total_size: u64) -> (f64, f64, f64) {
         &FILE_PALETTE
     };
 
-    let idx = stable_hash(&tile.path) as usize % palette.len();
+    let idx = usize::try_from(stable_hash(&tile.path) % (palette.len() as u64)).unwrap_or(0);
     let (base_r, base_g, base_b) = palette[idx];
 
     let lift = if tile.is_dir {
@@ -1888,7 +1883,13 @@ fn boost_color(r: f64, g: f64, b: f64, amount: f64) -> (f64, f64, f64) {
 }
 
 fn fit_label(text: &str, max_width: f64, approx_char_px: f64) -> String {
-    let max_chars = (max_width / approx_char_px).floor() as usize;
+    let raw_max = (max_width / approx_char_px).floor();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let max_chars = if raw_max.is_finite() && raw_max > 0.0 {
+        raw_max as usize
+    } else {
+        0
+    };
 
     if max_chars < 4 {
         return String::new();
@@ -1901,25 +1902,7 @@ fn fit_label(text: &str, max_width: f64, approx_char_px: f64) -> String {
 
     let keep = max_chars.saturating_sub(1);
     let prefix: String = chars.into_iter().take(keep).collect();
-    format!("{}…", prefix)
-}
-
-fn normalize_path(path: &str) -> String {
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() {
-        "/".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn display_name(path: &str) -> String {
-    std::path::Path::new(path)
-        .file_name()
-        .and_then(|v| v.to_str())
-        .filter(|v| !v.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| path.to_string())
+    format!("{prefix}…")
 }
 
 fn compact_path_for_label(path: &str, max_chars: usize) -> String {
@@ -1962,11 +1945,7 @@ fn show_disk_entry_details_dialog(
     } else {
         pick(lang, "文件", "File")
     };
-    let share = if shown_size > 0 {
-        entry.size as f64 * 100.0 / shown_size as f64
-    } else {
-        0.0
-    };
+    let share = percent_f64(entry.size, shown_size);
 
     let mut body = match lang {
         Language::ZhCn => format!(
@@ -2106,45 +2085,10 @@ fn show_disk_entry_context_menu(
         });
     }
 
-    let rect = gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1);
+    #[allow(clippy::cast_possible_truncation)]
+    let rect = gtk::gdk::Rectangle::new(x.round() as i32, y.round() as i32, 1, 1);
     popover.set_pointing_to(Some(&rect));
     popover.popup();
-}
-
-fn open_path_in_file_manager(path: &str) -> Result<(), glib::Error> {
-    let file = gtk::gio::File::for_path(path);
-    gtk::gio::AppInfo::launch_default_for_uri(
-        file.uri().as_str(),
-        None::<&gtk::gio::AppLaunchContext>,
-    )
-}
-
-fn format_size(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = 1024 * KB;
-    const GB: u64 = 1024 * MB;
-
-    if bytes >= GB {
-        format!("{:.1} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.1} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.0} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-fn format_duration_ms(ms: u64) -> String {
-    let total_secs = ms / 1000;
-    let secs = total_secs % 60;
-    let mins = (total_secs / 60) % 60;
-    let hours = total_secs / 3600;
-    if hours > 0 {
-        format!("{hours}:{mins:02}:{secs:02}")
-    } else {
-        format!("{mins}:{secs:02}")
-    }
 }
 
 fn format_disk_progress(progress: &disk::DiskProgress, lang: Language) -> String {

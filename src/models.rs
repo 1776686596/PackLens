@@ -6,6 +6,8 @@ pub struct Package {
     pub install_method: String,
     pub install_path: Option<String>,
     pub uninstall_command: Option<String>,
+    #[allow(dead_code)]
+    // Populated by apt/flatpak/desktop adapters; kept for upcoming panorama sorting/display
     pub size: Option<u64>,
     pub description: String,
     pub icon_name: Option<String>,
@@ -16,7 +18,6 @@ pub struct AdapterResult<T> {
     pub items: Vec<T>,
     pub warnings: Vec<String>,
     pub duration_ms: u64,
-    pub timestamp: f64,
 }
 
 pub struct RuntimeInfo {
@@ -47,8 +48,6 @@ pub struct GlobalPackageInfo {
 pub struct CacheInfo {
     pub name: String,
     pub path: String,
-    pub size: u64,
-    pub requires_sudo: bool,
 }
 
 #[derive(Clone)]

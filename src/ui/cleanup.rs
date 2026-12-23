@@ -2,6 +2,7 @@ use adw::prelude::*;
 use gtk::glib;
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -10,6 +11,8 @@ use crate::models::{CleanupSuggestion, RiskLevel};
 use crate::runtime;
 use crate::services::cleanup;
 use crate::subprocess::run_trusted_command;
+use crate::ui::common::{clear_list_box, copy_text_to_clipboard};
+use crate::util::format_size;
 
 static SCAN_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -20,7 +23,9 @@ struct CleanupRunPlan {
     moderate: usize,
 }
 
-pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw::NavigationPage {
+// TODO(phase-2): split cleanup page into submodules
+#[allow(clippy::too_many_lines)]
+pub fn build(token: &tokio_util::sync::CancellationToken, lang: Language) -> adw::NavigationPage {
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
 
     let banner = adw::Banner::new("");
@@ -403,16 +408,24 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
                 ),
             };
             if plan.moderate > 0 {
-                info.push_str(&match lang {
-                    Language::ZhCn => format!(" · 中等风险 {}", plan.moderate),
-                    Language::En => format!(" · moderate {}", plan.moderate),
-                });
+                match lang {
+                    Language::ZhCn => {
+                        let _ = write!(info, " · 中等风险 {}", plan.moderate);
+                    }
+                    Language::En => {
+                        let _ = write!(info, " · moderate {}", plan.moderate);
+                    }
+                }
             }
             if plan.skipped_sudo > 0 {
-                info.push_str(&match lang {
-                    Language::ZhCn => format!(" · 需 sudo 将跳过 {}", plan.skipped_sudo),
-                    Language::En => format!(" · skipped sudo {}", plan.skipped_sudo),
-                });
+                match lang {
+                    Language::ZhCn => {
+                        let _ = write!(info, " · 需 sudo 将跳过 {}", plan.skipped_sudo);
+                    }
+                    Language::En => {
+                        let _ = write!(info, " · skipped sudo {}", plan.skipped_sudo);
+                    }
+                }
             }
 
             confirm_label.set_label(&info);
@@ -649,10 +662,14 @@ fn suggestion_subtitle(s: &CleanupSuggestion, lang: Language) -> String {
     } else {
         s.command.clone()
     };
-    subtitle.push_str(&match lang {
-        Language::ZhCn => format!(" · 命令：{cmd_text}"),
-        Language::En => format!(" · Cmd: {cmd_text}"),
-    });
+    match lang {
+        Language::ZhCn => {
+            let _ = write!(subtitle, " · 命令：{cmd_text}");
+        }
+        Language::En => {
+            let _ = write!(subtitle, " · Cmd: {cmd_text}");
+        }
+    }
 
     if !s.targets.is_empty() {
         let target_text = s
@@ -661,17 +678,21 @@ fn suggestion_subtitle(s: &CleanupSuggestion, lang: Language) -> String {
             .map(|t| display_path(t))
             .collect::<Vec<_>>()
             .join(", ");
-        subtitle.push_str(&match lang {
-            Language::ZhCn => format!(" · 清理：{target_text}"),
-            Language::En => format!(" · Target: {target_text}"),
-        });
+        match lang {
+            Language::ZhCn => {
+                let _ = write!(subtitle, " · 清理：{target_text}");
+            }
+            Language::En => {
+                let _ = write!(subtitle, " · Target: {target_text}");
+            }
+        }
     }
 
     if lang == Language::ZhCn && s.command == "pip3 cache purge" {
         if let Some(first) = s.targets.first() {
             let p = display_path(first);
             if !p.is_empty() {
-                subtitle.push_str(&format!(" · 等效：rm -r {p}"));
+                let _ = write!(subtitle, " · 等效：rm -r {p}");
             }
         }
     }
@@ -786,39 +807,6 @@ fn build_copy_text(
     lines.sort();
     lines.dedup();
     lines.join("\n")
-}
-
-fn copy_text_to_clipboard(text: &str) -> bool {
-    let Some(display) = gtk::gdk::Display::default() else {
-        return false;
-    };
-
-    display.clipboard().set_text(text);
-    true
-}
-
-fn clear_list_box(list: &gtk::ListBox) {
-    let mut child = list.first_child();
-    while let Some(row) = child {
-        child = row.next_sibling();
-        list.remove(&row);
-    }
-}
-
-fn format_size(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = 1024 * KB;
-    const GB: u64 = 1024 * MB;
-
-    if bytes >= GB {
-        format!("{:.1} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.1} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.0} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{bytes} B")
-    }
 }
 
 #[cfg(test)]

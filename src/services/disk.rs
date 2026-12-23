@@ -4,8 +4,9 @@ use crate::adapters::cache::conda_cache::CondaCacheAdapter;
 use crate::adapters::cache::docker_cache::DockerCacheAdapter;
 use crate::adapters::cache::npm_cache::NpmCacheAdapter;
 use crate::adapters::cache::pip_cache::PipCacheAdapter;
-use crate::adapters::CacheAdapter;
-use crate::models::{CacheInfo, Package};
+use crate::adapters::BoxedCacheAdapter;
+use crate::models::CacheInfo;
+use crate::util::{display_name, elapsed_ms, normalize_path};
 use std::collections::HashMap;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -23,7 +24,6 @@ pub struct FolderUsage {
 
 pub struct DiskSnapshot {
     pub scan_id: u64,
-    pub mode: ScanMode,
     pub is_final: bool,
     pub caches: Vec<CacheInfo>,
     pub roots: Vec<String>,
@@ -40,7 +40,6 @@ pub enum DiskStage {
 #[derive(Clone, Debug)]
 pub struct DiskProgress {
     pub scan_id: u64,
-    pub mode: ScanMode,
     pub stage: DiskStage,
     pub current: Option<String>,
     pub done: u32,
@@ -61,6 +60,8 @@ pub enum ScanMode {
     Full,
 }
 
+// TODO(phase-2): split disk scan stages into helpers
+#[allow(clippy::too_many_lines)]
 pub async fn scan_all(
     tx: async_channel::Sender<DiskEvent>,
     token: CancellationToken,
@@ -72,7 +73,7 @@ pub async fn scan_all(
         let _ = tx.try_send(DiskEvent::Progress(progress));
     };
 
-    let adapters: Vec<Box<dyn CacheAdapterBoxed>> = vec![
+    let adapters: Vec<Box<dyn BoxedCacheAdapter>> = vec![
         Box::new(AptCacheAdapter),
         Box::new(PipCacheAdapter),
         Box::new(NpmCacheAdapter),
@@ -91,13 +92,12 @@ pub async fn scan_all(
 
         send_progress(DiskProgress {
             scan_id,
-            mode,
             stage: DiskStage::ScanningCaches,
             current: Some(adapter.name().to_string()),
             done: u32::try_from(idx).unwrap_or(u32::MAX),
             total: adapter_total,
             scanned_files: 0,
-            elapsed_ms: started.elapsed().as_millis() as u64,
+            elapsed_ms: elapsed_ms(&started),
             eta_ms: None,
         });
 
@@ -126,7 +126,7 @@ pub async fn scan_all(
 
     let include_root_fs = mode == ScanMode::Full && roots.iter().any(|root| root == "/");
     let total_roots =
-        u32::try_from(fast_roots.len() + if include_root_fs { 1 } else { 0 }).unwrap_or(u32::MAX);
+        u32::try_from(fast_roots.len() + usize::from(include_root_fs)).unwrap_or(u32::MAX);
 
     let mut folder_usage: HashMap<String, Vec<FolderUsage>> = HashMap::new();
     let mut roots_done = 0_u32;
@@ -143,13 +143,12 @@ pub async fn scan_all(
         let remaining_roots = total_roots.saturating_sub(roots_done);
         send_progress(DiskProgress {
             scan_id,
-            mode,
             stage: DiskStage::AnalyzingRoots,
             current: Some(root.clone()),
             done: roots_done,
             total: total_roots,
             scanned_files: 0,
-            elapsed_ms: started.elapsed().as_millis() as u64,
+            elapsed_ms: elapsed_ms(&started),
             eta_ms: avg_root_ms.map(|avg| avg.saturating_mul(u64::from(remaining_roots))),
         });
 
@@ -158,7 +157,6 @@ pub async fn scan_all(
         let token_for_worker = token.clone();
         let tx_for_progress = tx.clone();
         let scan_id_for_progress = scan_id;
-        let mode_for_progress = mode;
         let started_for_progress = started;
         let roots_done_for_progress = roots_done;
         let total_roots_for_progress = total_roots;
@@ -171,13 +169,12 @@ pub async fn scan_all(
                 });
                 let _ = tx_for_progress.try_send(DiskEvent::Progress(DiskProgress {
                     scan_id: scan_id_for_progress,
-                    mode: mode_for_progress,
                     stage: DiskStage::AnalyzingRoots,
                     current: Some(root_for_worker.clone()),
                     done: roots_done_for_progress,
                     total: total_roots_for_progress,
                     scanned_files: p.scanned_files,
-                    elapsed_ms: started_for_progress.elapsed().as_millis() as u64,
+                    elapsed_ms: elapsed_ms(&started_for_progress),
                     eta_ms,
                 }));
             })
@@ -199,20 +196,18 @@ pub async fn scan_all(
                 .append(&mut children);
         }
 
-        completed_root_ms_total =
-            completed_root_ms_total.saturating_add(root_started.elapsed().as_millis() as u64);
+        completed_root_ms_total = completed_root_ms_total.saturating_add(elapsed_ms(&root_started));
         completed_root_count = completed_root_count.saturating_add(1);
         roots_done = roots_done.saturating_add(1);
 
         send_progress(DiskProgress {
             scan_id,
-            mode,
             stage: DiskStage::AnalyzingRoots,
             current: Some(root.clone()),
             done: roots_done,
             total: total_roots,
             scanned_files: 0,
-            elapsed_ms: started.elapsed().as_millis() as u64,
+            elapsed_ms: elapsed_ms(&started),
             eta_ms: estimate_eta_ms(
                 completed_root_ms_total,
                 completed_root_count,
@@ -226,7 +221,6 @@ pub async fn scan_all(
 
     let event = DiskSnapshot {
         scan_id,
-        mode,
         is_final: !include_root_fs,
         caches: all_caches.clone(),
         roots: roots.clone(),
@@ -246,13 +240,12 @@ pub async fn scan_all(
         let remaining_roots = total_roots.saturating_sub(roots_done);
         send_progress(DiskProgress {
             scan_id,
-            mode,
             stage: DiskStage::AnalyzingRoots,
             current: Some("/".to_string()),
             done: roots_done,
             total: total_roots,
             scanned_files: 0,
-            elapsed_ms: started.elapsed().as_millis() as u64,
+            elapsed_ms: elapsed_ms(&started),
             eta_ms: avg_root_ms.map(|avg| avg.saturating_mul(u64::from(remaining_roots))),
         });
 
@@ -261,7 +254,6 @@ pub async fn scan_all(
         let token_for_worker = token.clone();
         let tx_for_progress = tx.clone();
         let scan_id_for_progress = scan_id;
-        let mode_for_progress = mode;
         let started_for_progress = started;
         let roots_done_for_progress = roots_done;
         let total_roots_for_progress = total_roots;
@@ -274,13 +266,12 @@ pub async fn scan_all(
                 });
                 let _ = tx_for_progress.try_send(DiskEvent::Progress(DiskProgress {
                     scan_id: scan_id_for_progress,
-                    mode: mode_for_progress,
                     stage: DiskStage::AnalyzingRoots,
                     current: Some(root_for_worker.clone()),
                     done: roots_done_for_progress,
                     total: total_roots_for_progress,
                     scanned_files: p.scanned_files,
-                    elapsed_ms: started_for_progress.elapsed().as_millis() as u64,
+                    elapsed_ms: elapsed_ms(&started_for_progress),
                     eta_ms,
                 }));
             })
@@ -304,20 +295,18 @@ pub async fn scan_all(
 
         sort_and_dedup_children(&mut folder_usage);
 
-        completed_root_ms_total =
-            completed_root_ms_total.saturating_add(root_started.elapsed().as_millis() as u64);
+        completed_root_ms_total = completed_root_ms_total.saturating_add(elapsed_ms(&root_started));
         completed_root_count = completed_root_count.saturating_add(1);
         roots_done = roots_done.saturating_add(1);
 
         send_progress(DiskProgress {
             scan_id,
-            mode,
             stage: DiskStage::AnalyzingRoots,
             current: Some("/".to_string()),
             done: roots_done,
             total: total_roots,
             scanned_files: 0,
-            elapsed_ms: started.elapsed().as_millis() as u64,
+            elapsed_ms: elapsed_ms(&started),
             eta_ms: estimate_eta_ms(
                 completed_root_ms_total,
                 completed_root_count,
@@ -328,7 +317,6 @@ pub async fn scan_all(
 
         let final_event = DiskSnapshot {
             scan_id,
-            mode,
             is_final: true,
             caches: all_caches,
             roots,
@@ -339,46 +327,14 @@ pub async fn scan_all(
 
     send_progress(DiskProgress {
         scan_id,
-        mode,
         stage: DiskStage::Finished,
         current: None,
         done: total_roots,
         total: total_roots,
         scanned_files: 0,
-        elapsed_ms: started.elapsed().as_millis() as u64,
+        elapsed_ms: elapsed_ms(&started),
         eta_ms: Some(0),
     });
-}
-
-pub fn rank_packages(packages: &[Package], top_n: u32) -> Vec<&Package> {
-    let top_n = top_n.clamp(10, 200) as usize;
-    let mut sorted: Vec<&Package> = packages.iter().collect();
-    sorted.sort_by(|a, b| match (a.size, b.size) {
-        (Some(a_s), Some(b_s)) => b_s.cmp(&a_s),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    });
-    sorted.truncate(top_n);
-    sorted
-}
-
-trait CacheAdapterBoxed: Send + Sync {
-    fn name(&self) -> &str;
-    fn list_caches_boxed(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<CacheInfo>> + Send + '_>>;
-}
-
-impl<T: CacheAdapter> CacheAdapterBoxed for T {
-    fn name(&self) -> &str {
-        CacheAdapter::name(self)
-    }
-    fn list_caches_boxed(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<CacheInfo>> + Send + '_>> {
-        Box::pin(self.list_caches())
-    }
 }
 
 pub struct AnalyzeProgress {
@@ -435,8 +391,7 @@ pub fn analyze_tree_entries(
         let parent = path
             .parent()
             .and_then(|v| v.to_str())
-            .map(normalize_path)
-            .unwrap_or_else(|| root.clone());
+            .map_or_else(|| root.clone(), normalize_path);
         files_by_parent
             .entry(parent)
             .or_default()
@@ -540,24 +495,6 @@ fn file_disk_usage_bytes(meta: &std::fs::Metadata) -> u64 {
     {
         meta.len()
     }
-}
-
-fn normalize_path(path: &str) -> String {
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() {
-        "/".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn display_name(path: &str) -> String {
-    Path::new(path)
-        .file_name()
-        .and_then(|v| v.to_str())
-        .filter(|v| !v.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| path.to_string())
 }
 
 fn system_scan_roots(mode: ScanMode) -> Vec<String> {

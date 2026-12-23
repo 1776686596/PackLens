@@ -1,4 +1,3 @@
-use std::future::Future;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -24,122 +23,114 @@ struct PipPkg {
 pub struct PythonEnvAdapter;
 
 impl EnvironmentAdapter for PythonEnvAdapter {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "python"
     }
 
-    fn detect_runtimes(&self) -> impl Future<Output = Vec<RuntimeInfo>> + Send {
-        async move {
-            if !command_exists("python3") {
+    async fn detect_runtimes(&self) -> Vec<RuntimeInfo> {
+        if !command_exists("python3") {
+            return Vec::new();
+        }
+        let output = match run_command("python3", &["--version"], 5).await {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::warn!("python3 --version: {e}");
                 return Vec::new();
             }
-            let output = match run_command("python3", &["--version"], 5).await {
-                Ok(o) => o,
-                Err(e) => {
-                    tracing::warn!("python3 --version: {e}");
-                    return Vec::new();
-                }
-            };
-            let line = first_non_empty_line(&output.stdout, &output.stderr);
-            let version = match line.strip_prefix("Python ") {
-                Some(v) => v.to_string(),
-                None => {
-                    tracing::warn!("unexpected python version: {line}");
-                    return Vec::new();
-                }
-            };
-            let path = resolve_path("python3").await.unwrap_or_default();
-            vec![RuntimeInfo {
-                language: "python".into(),
-                version,
-                install_method: detect_install_method(&path).into(),
-                path,
-            }]
-        }
+        };
+        let line = first_non_empty_line(&output.stdout, &output.stderr);
+        let version = if let Some(v) = line.strip_prefix("Python ") {
+            v.to_string()
+        } else {
+            tracing::warn!("unexpected python version: {line}");
+            return Vec::new();
+        };
+        let path = resolve_path("python3").await.unwrap_or_default();
+        vec![RuntimeInfo {
+            language: "python".into(),
+            version,
+            install_method: detect_install_method(&path).into(),
+            path,
+        }]
     }
 
-    fn detect_version_managers(&self) -> impl Future<Output = Vec<VersionManagerInfo>> + Send {
-        async move {
-            let mut managers = Vec::new();
+    async fn detect_version_managers(&self) -> Vec<VersionManagerInfo> {
+        let mut managers = Vec::new();
 
-            if command_exists("conda") {
-                if let Ok(output) = run_command("conda", &["env", "list", "--json"], 5).await {
-                    let versions = serde_json::from_str::<CondaEnvList>(&output.stdout)
-                        .map(|e| {
-                            e.envs
-                                .into_iter()
-                                .map(|p| ManagedVersion {
-                                    version: conda_env_name(&p),
-                                    active: false,
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    managers.push(VersionManagerInfo {
-                        name: "conda".into(),
-                        managed_versions: versions,
-                        path: resolve_path("conda").await.unwrap_or_default(),
-                    });
-                }
-            }
-
-            if command_exists("uv") {
-                if run_command("uv", &["--version"], 5).await.is_ok() {
-                    managers.push(VersionManagerInfo {
-                        name: "uv".into(),
-                        managed_versions: Vec::new(),
-                        path: resolve_path("uv").await.unwrap_or_default(),
-                    });
-                }
-            }
-
-            managers
-        }
-    }
-
-    fn list_global_packages(&self) -> impl Future<Output = Vec<GlobalPackageInfo>> + Send {
-        async move {
-            let mut packages = Vec::<GlobalPackageInfo>::new();
-
-            if command_exists("pip3") {
-                match run_command("pip3", &["list", "--format=json"], 5).await {
-                    Ok(output) => {
-                        let parsed = serde_json::from_str::<Vec<PipPkg>>(&output.stdout)
-                            .map(|pkgs| {
-                                pkgs.into_iter()
-                                    .map(|p| GlobalPackageInfo {
-                                        manager: "pip".into(),
-                                        name: p.name,
-                                        version: p.version,
-                                    })
-                                    .collect::<Vec<_>>()
+        if command_exists("conda") {
+            if let Ok(output) = run_command("conda", &["env", "list", "--json"], 5).await {
+                let versions = serde_json::from_str::<CondaEnvList>(&output.stdout)
+                    .map(|e| {
+                        e.envs
+                            .into_iter()
+                            .map(|p| ManagedVersion {
+                                version: conda_env_name(&p),
+                                active: false,
                             })
-                            .unwrap_or_else(|e| {
-                                tracing::warn!("pip json parse: {e}");
-                                Vec::new()
-                            });
-                        packages.extend(parsed);
-                    }
-                    Err(e) => tracing::warn!("pip3 list: {e}"),
-                }
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                managers.push(VersionManagerInfo {
+                    name: "conda".into(),
+                    managed_versions: versions,
+                    path: resolve_path("conda").await.unwrap_or_default(),
+                });
             }
-
-            if command_exists("uv") {
-                match run_command("uv", &["tool", "list"], 10).await {
-                    Ok(output) => packages.extend(parse_uv_tool_list(&output.stdout)),
-                    Err(e) => tracing::warn!("uv tool list: {e}"),
-                }
-            }
-
-            if command_exists("pipx") {
-                match run_command("pipx", &["list", "--json"], 10).await {
-                    Ok(output) => packages.extend(parse_pipx_list_json(&output.stdout)),
-                    Err(e) => tracing::warn!("pipx list --json: {e}"),
-                }
-            }
-
-            normalize_global_packages(packages)
         }
+
+        if command_exists("uv") && run_command("uv", &["--version"], 5).await.is_ok() {
+            managers.push(VersionManagerInfo {
+                name: "uv".into(),
+                managed_versions: Vec::new(),
+                path: resolve_path("uv").await.unwrap_or_default(),
+            });
+        }
+
+        managers
+    }
+
+    async fn list_global_packages(&self) -> Vec<GlobalPackageInfo> {
+        let mut packages = Vec::<GlobalPackageInfo>::new();
+
+        if command_exists("pip3") {
+            match run_command("pip3", &["list", "--format=json"], 5).await {
+                Ok(output) => {
+                    let parsed = serde_json::from_str::<Vec<PipPkg>>(&output.stdout).map_or_else(
+                        |e| {
+                            tracing::warn!("pip json parse: {e}");
+                            Vec::new()
+                        },
+                        |pkgs| {
+                            pkgs.into_iter()
+                                .map(|p| GlobalPackageInfo {
+                                    manager: "pip".into(),
+                                    name: p.name,
+                                    version: p.version,
+                                })
+                                .collect::<Vec<_>>()
+                        },
+                    );
+                    packages.extend(parsed);
+                }
+                Err(e) => tracing::warn!("pip3 list: {e}"),
+            }
+        }
+
+        if command_exists("uv") {
+            match run_command("uv", &["tool", "list"], 10).await {
+                Ok(output) => packages.extend(parse_uv_tool_list(&output.stdout)),
+                Err(e) => tracing::warn!("uv tool list: {e}"),
+            }
+        }
+
+        if command_exists("pipx") {
+            match run_command("pipx", &["list", "--json"], 10).await {
+                Ok(output) => packages.extend(parse_pipx_list_json(&output.stdout)),
+                Err(e) => tracing::warn!("pipx list --json: {e}"),
+            }
+        }
+
+        normalize_global_packages(packages)
     }
 }
 
@@ -228,9 +219,7 @@ fn normalize_version_token(token: &str) -> Option<String> {
         .trim_end_matches(')');
     let normalized = trimmed.trim_start_matches('v');
     let mut chars = normalized.chars();
-    let Some(first) = chars.next() else {
-        return None;
-    };
+    let first = chars.next()?;
     if !first.is_ascii_digit() {
         return None;
     }
@@ -254,12 +243,12 @@ mod tests {
 
     #[test]
     fn parse_uv_tool_list_skips_headers_and_extracts_versions() {
-        let raw = r#"
+        let raw = r"
 Tool Version
 ---- -------
 ruff v0.6.0
 black 24.2.0
-"#;
+";
 
         let pkgs = parse_uv_tool_list(raw);
         assert!(pkgs

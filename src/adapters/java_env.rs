@@ -1,5 +1,3 @@
-use std::future::Future;
-
 use crate::adapters::util::{command_exists, first_non_empty_line, resolve_path};
 use crate::adapters::EnvironmentAdapter;
 use crate::models::{detect_install_method, GlobalPackageInfo, RuntimeInfo, VersionManagerInfo};
@@ -8,33 +6,31 @@ use crate::subprocess::run_command;
 pub struct JavaEnvAdapter;
 
 impl EnvironmentAdapter for JavaEnvAdapter {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "java"
     }
 
-    fn detect_runtimes(&self) -> impl Future<Output = Vec<RuntimeInfo>> + Send {
-        async move {
-            let mut runtimes = Vec::new();
-            if command_exists("java") {
-                if let Some(rt) = detect_java_like("java", "java").await {
-                    runtimes.push(rt);
-                }
+    async fn detect_runtimes(&self) -> Vec<RuntimeInfo> {
+        let mut runtimes = Vec::new();
+        if command_exists("java") {
+            if let Some(rt) = detect_java_like("java", "java").await {
+                runtimes.push(rt);
             }
-            if command_exists("javac") {
-                if let Some(rt) = detect_java_like("javac", "javac").await {
-                    runtimes.push(rt);
-                }
-            }
-            runtimes
         }
+        if command_exists("javac") {
+            if let Some(rt) = detect_java_like("javac", "javac").await {
+                runtimes.push(rt);
+            }
+        }
+        runtimes
     }
 
-    fn detect_version_managers(&self) -> impl Future<Output = Vec<VersionManagerInfo>> + Send {
-        async move { Vec::new() }
+    async fn detect_version_managers(&self) -> Vec<VersionManagerInfo> {
+        Vec::new()
     }
 
-    fn list_global_packages(&self) -> impl Future<Output = Vec<GlobalPackageInfo>> + Send {
-        async move { Vec::new() }
+    async fn list_global_packages(&self) -> Vec<GlobalPackageInfo> {
+        Vec::new()
     }
 }
 

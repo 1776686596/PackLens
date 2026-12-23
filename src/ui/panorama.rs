@@ -17,6 +17,11 @@ use crate::models::{parse_canonical_id, Package};
 use crate::runtime;
 use crate::services::discovery;
 use crate::subprocess::run_command;
+use crate::ui::common::{clear_box, copy_text_to_clipboard, open_path_in_file_manager};
+use crate::util::{
+    elapsed_ms, extract_env_assignment, f64_to_u64_saturating, format_duration_ms, format_size,
+    normalize_path, parse_dpkg_owner, percent_f64,
+};
 
 #[derive(Clone)]
 struct SelectedPackage {
@@ -117,7 +122,7 @@ enum SizeScanEvent {
 const SIZE_SCAN_CANCELLED: &str = "__SIZE_SCAN_CANCELLED__";
 static PANORAMA_STYLE_ONCE: Once = Once::new();
 
-const PANORAMA_PAGE_CSS: &str = r#"
+const PANORAMA_PAGE_CSS: &str = r"
 .size-entry-card {
   padding: 6px 8px;
   border-radius: 10px;
@@ -173,9 +178,11 @@ const PANORAMA_PAGE_CSS: &str = r#"
 .size-mode-dropdown {
   min-width: 172px;
 }
-"#;
+";
 
-pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw::NavigationPage {
+// TODO(phase-2): split panorama page and extract package size service
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+pub fn build(token: &tokio_util::sync::CancellationToken, lang: Language) -> adw::NavigationPage {
     ensure_panorama_style();
 
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -567,7 +574,7 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
                 let scan_token = page_token.child_token();
                 *size_scan_token.borrow_mut() = Some(scan_token.clone());
 
-                clear_list_box(&size_detail_list);
+                clear_box(&size_detail_list);
                 size_summary_row.set_subtitle(pick(lang, "计算中...", "Calculating..."));
                 size_targets_row.set_subtitle(pick(
                     lang,
@@ -731,10 +738,12 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
                                             dsz.set_subtitle(&summary_text);
 
                                             size_total_state.set(scan.total_size);
-                                            *size_entries_state.borrow_mut() = scan.entries.clone();
+                                            size_entries_state
+                                                .borrow_mut()
+                                                .clone_from(&scan.entries);
 
                                             render_size_entries_incremental(
-                                                size_detail_list.clone(),
+                                                &size_detail_list,
                                                 scan.entries,
                                                 scan.total_size,
                                                 percent_mode_state.get(),
@@ -813,9 +822,9 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
                     return;
                 }
 
-                clear_list_box(&size_detail_list);
+                clear_box(&size_detail_list);
                 render_size_entries_incremental(
-                    size_detail_list.clone(),
+                    &size_detail_list,
                     entries,
                     size_total_state.get(),
                     mode,
@@ -841,9 +850,9 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
                     return;
                 }
 
-                clear_list_box(&size_detail_list);
+                clear_box(&size_detail_list);
                 render_size_entries_incremental(
-                    size_detail_list.clone(),
+                    &size_detail_list,
                     entries,
                     size_total_state.get(),
                     percent_mode_state.get(),
@@ -926,120 +935,117 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
             }
 
             let item = sel.selected_item();
-            match item.and_downcast::<glib::BoxedAnyObject>() {
-                Some(obj) => {
-                    let pkg: std::cell::Ref<Package> = obj.borrow();
-                    let selected = SelectedPackage {
-                        canonical_id: pkg.canonical_id.clone(),
-                        source: pkg.source.clone(),
-                        install_method: pkg.install_method.clone(),
-                        install_path: pkg.install_path.clone(),
-                        desktop_file: pkg.desktop_file.clone(),
-                        uninstall_command: pkg.uninstall_command.clone(),
-                    };
-                    *selected_pkg.borrow_mut() = Some(selected.clone());
-                    size_request_id.set(size_request_id.get().saturating_add(1));
-                    dn.set_subtitle(&glib::markup_escape_text(&pkg.name));
+            if let Some(obj) = item.and_downcast::<glib::BoxedAnyObject>() {
+                let pkg: std::cell::Ref<Package> = obj.borrow();
+                let selected = SelectedPackage {
+                    canonical_id: pkg.canonical_id.clone(),
+                    source: pkg.source.clone(),
+                    install_method: pkg.install_method.clone(),
+                    install_path: pkg.install_path.clone(),
+                    desktop_file: pkg.desktop_file.clone(),
+                    uninstall_command: pkg.uninstall_command.clone(),
+                };
+                *selected_pkg.borrow_mut() = Some(selected.clone());
+                size_request_id.set(size_request_id.get().saturating_add(1));
+                dn.set_subtitle(&glib::markup_escape_text(&pkg.name));
 
-                    let version_req = version_request_id.get().saturating_add(1);
-                    version_request_id.set(version_req);
-                    if pkg.version.is_empty() {
-                        dv.set_subtitle(pick(lang, "检测中...", "Resolving..."));
+                let version_req = version_request_id.get().saturating_add(1);
+                version_request_id.set(version_req);
+                if pkg.version.is_empty() {
+                    dv.set_subtitle(pick(lang, "检测中...", "Resolving..."));
 
-                        let (tx, rx) = async_channel::bounded::<(u64, Option<String>)>(1);
-                        runtime::spawn(async move {
-                            let detected = resolve_display_version(&selected).await;
-                            let _ = tx.send((version_req, detected)).await;
-                        });
+                    let (tx, rx) = async_channel::bounded::<(u64, Option<String>)>(1);
+                    runtime::spawn(async move {
+                        let detected = resolve_display_version(&selected).await;
+                        let _ = tx.send((version_req, detected)).await;
+                    });
 
-                        let dv = dv.clone();
-                        let version_request_id = version_request_id.clone();
-                        glib::spawn_future_local(async move {
-                            if let Ok((done_id, version)) = rx.recv().await {
-                                if done_id != version_request_id.get() {
-                                    return;
-                                }
-                                dv.set_subtitle(&glib::markup_escape_text(
-                                    version.as_deref().unwrap_or("-"),
-                                ));
+                    let dv = dv.clone();
+                    let version_request_id = version_request_id.clone();
+                    glib::spawn_future_local(async move {
+                        if let Ok((done_id, version)) = rx.recv().await {
+                            if done_id != version_request_id.get() {
+                                return;
                             }
-                        });
-                    } else {
-                        dv.set_subtitle(&glib::markup_escape_text(&pkg.version));
-                    }
+                            dv.set_subtitle(&glib::markup_escape_text(
+                                version.as_deref().unwrap_or("-"),
+                            ));
+                        }
+                    });
+                } else {
+                    dv.set_subtitle(&glib::markup_escape_text(&pkg.version));
+                }
 
-                    dso.set_subtitle(&glib::markup_escape_text(&pkg.source));
-                    dim.set_subtitle(&glib::markup_escape_text(
-                        if pkg.install_method.is_empty() {
-                            "-"
-                        } else {
-                            &pkg.install_method
-                        },
-                    ));
-                    dsz.set_subtitle(pick(lang, "点击进入大小明细", "Click for size details"));
-                    dsz.set_sensitive(true);
-                    size_refresh_btn.set_sensitive(true);
-                    size_cancel_btn.set_sensitive(false);
-                    percent_mode_dropdown.set_selected(0);
-                    percent_mode_state.set(PercentageMode::RelativeMax);
-                    entry_view_dropdown.set_selected(0);
-                    entry_view_state.set(EntryViewMode::Folders);
-                    size_total_state.set(0);
-                    size_entries_state.borrow_mut().clear();
-                    size_summary_row.set_subtitle("-");
-                    size_targets_row.set_subtitle("-");
-                    size_targets_row.set_tooltip_text(None);
-                    clear_list_box(&size_detail_list);
-                    dpath.set_subtitle(&glib::markup_escape_text(
-                        pkg.install_path.as_deref().unwrap_or("-"),
-                    ));
-                    *open_path_target.borrow_mut() =
-                        resolve_install_path_directory(pkg.install_path.as_deref());
-                    if let Some(command) = pkg.uninstall_command.as_deref() {
-                        duninstall.set_subtitle(&glib::markup_escape_text(command));
-                        duninstall.set_sensitive(true);
-                        uninstall_copy_btn.set_sensitive(true);
-                        *uninstall_command_target.borrow_mut() = Some(command.to_string());
-                    } else {
-                        duninstall.set_subtitle("-");
-                        duninstall.set_sensitive(false);
-                        uninstall_copy_btn.set_sensitive(false);
-                        *uninstall_command_target.borrow_mut() = None;
-                    }
-                    dd.set_subtitle(&glib::markup_escape_text(if pkg.description.is_empty() {
+                dso.set_subtitle(&glib::markup_escape_text(&pkg.source));
+                dim.set_subtitle(&glib::markup_escape_text(
+                    if pkg.install_method.is_empty() {
                         "-"
                     } else {
-                        &pkg.description
-                    }));
-                    di.set_subtitle(&glib::markup_escape_text(&pkg.canonical_id));
-                    ds.set_visible_child_name("detail");
-                }
-                None => {
-                    *selected_pkg.borrow_mut() = None;
-                    size_request_id.set(size_request_id.get().saturating_add(1));
-                    version_request_id.set(version_request_id.get().saturating_add(1));
-                    dv.set_subtitle("-");
-                    dsz.set_subtitle("-");
-                    dsz.set_sensitive(false);
-                    size_refresh_btn.set_sensitive(false);
-                    size_cancel_btn.set_sensitive(false);
-                    percent_mode_dropdown.set_selected(0);
-                    percent_mode_state.set(PercentageMode::RelativeMax);
-                    entry_view_dropdown.set_selected(0);
-                    entry_view_state.set(EntryViewMode::Folders);
-                    size_total_state.set(0);
-                    size_entries_state.borrow_mut().clear();
-                    size_summary_row.set_subtitle("-");
-                    size_targets_row.set_subtitle("-");
-                    size_targets_row.set_tooltip_text(None);
-                    clear_list_box(&size_detail_list);
-                    *open_path_target.borrow_mut() = None;
+                        &pkg.install_method
+                    },
+                ));
+                dsz.set_subtitle(pick(lang, "点击进入大小明细", "Click for size details"));
+                dsz.set_sensitive(true);
+                size_refresh_btn.set_sensitive(true);
+                size_cancel_btn.set_sensitive(false);
+                percent_mode_dropdown.set_selected(0);
+                percent_mode_state.set(PercentageMode::RelativeMax);
+                entry_view_dropdown.set_selected(0);
+                entry_view_state.set(EntryViewMode::Folders);
+                size_total_state.set(0);
+                size_entries_state.borrow_mut().clear();
+                size_summary_row.set_subtitle("-");
+                size_targets_row.set_subtitle("-");
+                size_targets_row.set_tooltip_text(None);
+                clear_box(&size_detail_list);
+                dpath.set_subtitle(&glib::markup_escape_text(
+                    pkg.install_path.as_deref().unwrap_or("-"),
+                ));
+                *open_path_target.borrow_mut() =
+                    resolve_install_path_directory(pkg.install_path.as_deref());
+                if let Some(command) = pkg.uninstall_command.as_deref() {
+                    duninstall.set_subtitle(&glib::markup_escape_text(command));
+                    duninstall.set_sensitive(true);
+                    uninstall_copy_btn.set_sensitive(true);
+                    *uninstall_command_target.borrow_mut() = Some(command.to_string());
+                } else {
                     duninstall.set_subtitle("-");
                     duninstall.set_sensitive(false);
                     uninstall_copy_btn.set_sensitive(false);
                     *uninstall_command_target.borrow_mut() = None;
-                    ds.set_visible_child_name("empty");
                 }
+                dd.set_subtitle(&glib::markup_escape_text(if pkg.description.is_empty() {
+                    "-"
+                } else {
+                    &pkg.description
+                }));
+                di.set_subtitle(&glib::markup_escape_text(&pkg.canonical_id));
+                ds.set_visible_child_name("detail");
+            } else {
+                *selected_pkg.borrow_mut() = None;
+                size_request_id.set(size_request_id.get().saturating_add(1));
+                version_request_id.set(version_request_id.get().saturating_add(1));
+                dv.set_subtitle("-");
+                dsz.set_subtitle("-");
+                dsz.set_sensitive(false);
+                size_refresh_btn.set_sensitive(false);
+                size_cancel_btn.set_sensitive(false);
+                percent_mode_dropdown.set_selected(0);
+                percent_mode_state.set(PercentageMode::RelativeMax);
+                entry_view_dropdown.set_selected(0);
+                entry_view_state.set(EntryViewMode::Folders);
+                size_total_state.set(0);
+                size_entries_state.borrow_mut().clear();
+                size_summary_row.set_subtitle("-");
+                size_targets_row.set_subtitle("-");
+                size_targets_row.set_tooltip_text(None);
+                clear_box(&size_detail_list);
+                *open_path_target.borrow_mut() = None;
+                duninstall.set_subtitle("-");
+                duninstall.set_sensitive(false);
+                uninstall_copy_btn.set_sensitive(false);
+                *uninstall_command_target.borrow_mut() = None;
+                ds.set_visible_child_name("empty");
             }
         });
     }
@@ -1153,34 +1159,6 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
         .build()
 }
 
-fn format_size(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = 1024 * KB;
-    const GB: u64 = 1024 * MB;
-
-    if bytes >= GB {
-        format!("{:.1} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.1} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.0} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-fn format_duration_ms(ms: u64) -> String {
-    let total_secs = ms / 1000;
-    let secs = total_secs % 60;
-    let mins = (total_secs / 60) % 60;
-    let hours = total_secs / 3600;
-    if hours > 0 {
-        format!("{hours}:{mins:02}:{secs:02}")
-    } else {
-        format!("{mins}:{secs:02}")
-    }
-}
-
 fn format_size_scan_progress(progress: &SizeScanProgress, lang: Language) -> String {
     let elapsed = format_duration_ms(progress.elapsed_ms);
     let eta = progress.eta_ms.filter(|v| *v > 0).map(format_duration_ms);
@@ -1249,15 +1227,8 @@ fn system_packages_toggle_label(lang: Language, expanded: bool) -> &'static str 
     }
 }
 
-fn copy_text_to_clipboard(text: &str) -> bool {
-    let Some(display) = gtk::gdk::Display::default() else {
-        return false;
-    };
-
-    display.clipboard().set_text(text);
-    true
-}
-
+// TODO(phase-2): move package size calculation to services/package_size.rs
+#[allow(clippy::too_many_lines)]
 async fn calculate_package_size_details(
     pkg: &SelectedPackage,
     token: CancellationToken,
@@ -1296,7 +1267,7 @@ async fn calculate_package_size_details(
     let mut visited = BTreeSet::<String>::new();
     let mut effective_targets = Vec::<SizePathCandidate>::new();
     for target in targets {
-        let key = normalize_path_key(&target.path);
+        let key = normalize_path(&target.path);
         if visited.insert(key) {
             effective_targets.push(target);
         }
@@ -1342,7 +1313,7 @@ async fn calculate_package_size_details(
                 targets_done: idx,
                 targets_total,
                 scanned_files: 0,
-                elapsed_ms: started.elapsed().as_millis() as u64,
+                elapsed_ms: elapsed_ms(&started),
                 eta_ms,
             },
         });
@@ -1375,7 +1346,7 @@ async fn calculate_package_size_details(
                         targets_done: idx_for_progress,
                         targets_total: targets_total_for_progress,
                         scanned_files: file_count,
-                        elapsed_ms: started_for_progress.elapsed().as_millis() as u64,
+                        elapsed_ms: elapsed_ms(&started_for_progress),
                         eta_ms,
                     },
                 });
@@ -1402,7 +1373,7 @@ async fn calculate_package_size_details(
         }
 
         completed_target_ms_total =
-            completed_target_ms_total.saturating_add(scan_started.elapsed().as_millis() as u64);
+            completed_target_ms_total.saturating_add(elapsed_ms(&scan_started));
         completed_target_count = completed_target_count.saturating_add(1);
 
         let avg_ms = Some(completed_target_ms_total / u64::from(completed_target_count));
@@ -1417,7 +1388,7 @@ async fn calculate_package_size_details(
                 targets_done: idx.saturating_add(1),
                 targets_total,
                 scanned_files: 0,
-                elapsed_ms: started.elapsed().as_millis() as u64,
+                elapsed_ms: elapsed_ms(&started),
                 eta_ms,
             },
         });
@@ -1477,7 +1448,7 @@ async fn calculate_package_size_details(
 }
 
 fn render_size_entries_incremental(
-    list: gtk::Box,
+    list: &gtk::Box,
     entries: Vec<SizeEntry>,
     total_size: u64,
     mode: PercentageMode,
@@ -1530,7 +1501,7 @@ fn render_size_entries_incremental(
                 drop(q);
                 if omitted > 0 {
                     let note = gtk::Label::new(Some(&match lang {
-                        Language::ZhCn => format!("为保证界面流畅，已省略 {} 条明细", omitted),
+                        Language::ZhCn => format!("为保证界面流畅，已省略 {omitted} 条明细"),
                         Language::En => {
                             format!("Omitted {omitted} entries for UI responsiveness")
                         }
@@ -1595,9 +1566,7 @@ fn collect_target_files(
     };
 
     if meta.is_file() {
-        if let Some(record) = metadata_to_record(&meta) {
-            files.insert(path.to_string(), record);
-        }
+        files.insert(path.to_string(), metadata_to_record(&meta));
         on_progress(files.len());
         return Ok(TargetFiles {
             files,
@@ -1615,7 +1584,7 @@ fn collect_target_files(
         });
     }
 
-    for entry in walkdir::WalkDir::new(p).follow_links(false).into_iter() {
+    for entry in walkdir::WalkDir::new(p).follow_links(false) {
         if token.is_cancelled() {
             return Err(SIZE_SCAN_CANCELLED.to_string());
         }
@@ -1655,16 +1624,15 @@ fn collect_target_files(
         }
 
         let file_path = entry.path().to_string_lossy().into_owned();
-        if let Some(record) = metadata_to_record(&file_meta) {
-            files
-                .entry(file_path)
-                .and_modify(|existing| {
-                    if record.size > existing.size {
-                        *existing = record;
-                    }
-                })
-                .or_insert(record);
-        }
+        let record = metadata_to_record(&file_meta);
+        files
+            .entry(file_path)
+            .and_modify(|existing| {
+                if record.size > existing.size {
+                    *existing = record;
+                }
+            })
+            .or_insert(record);
 
         if last_emit.elapsed() >= Duration::from_millis(450) {
             on_progress(files.len());
@@ -1680,28 +1648,24 @@ fn collect_target_files(
     })
 }
 
-fn metadata_to_record(meta: &std::fs::Metadata) -> Option<FileRecord> {
+fn metadata_to_record(meta: &std::fs::Metadata) -> FileRecord {
     #[cfg(unix)]
     {
         let allocated = meta.blocks().saturating_mul(512);
         let size = if allocated > 0 { allocated } else { meta.len() };
-        Some(FileRecord {
+        FileRecord {
             dev: meta.dev(),
             ino: meta.ino(),
             size,
-        })
+        }
     }
 
     #[cfg(not(unix))]
     {
-        if meta.is_file() {
-            Some(FileRecord {
-                dev: 0,
-                ino: 0,
-                size: meta.len(),
-            })
-        } else {
-            None
+        FileRecord {
+            dev: 0,
+            ino: 0,
+            size: meta.len(),
         }
     }
 }
@@ -1764,9 +1728,8 @@ fn find_matching_child_dirs(base: &Path, key: &str) -> Vec<PathBuf> {
         out.push(direct);
     }
 
-    let base_iter = match std::fs::read_dir(base) {
-        Ok(v) => v,
-        Err(_) => return out,
+    let Ok(base_iter) = std::fs::read_dir(base) else {
+        return out;
     };
 
     let want = normalize_loose_key(key);
@@ -1963,15 +1926,6 @@ fn desktop_workdir_from_file(desktop_file: &str) -> Option<String> {
     Some(normalized.to_string())
 }
 
-fn extract_env_assignment(exec_raw: &str, key: &str) -> Option<String> {
-    let prefix = format!("{key}=");
-    exec_raw
-        .split_whitespace()
-        .map(|token| token.trim_matches('"').trim_matches('\''))
-        .find_map(|token| token.strip_prefix(&prefix).map(ToString::to_string))
-        .map(|v| v.trim_matches('"').trim_matches('\'').to_string())
-}
-
 fn wine_prefix_from_desktop_file(desktop_file: &str) -> Option<String> {
     let path = Path::new(desktop_file);
     let de = DesktopEntry::from_path(path, None::<&[&str]>).ok()?;
@@ -2030,7 +1984,7 @@ fn conda_root_from_install_path(path: &str) -> Option<String> {
     for marker in markers {
         let needle = format!("/{marker}/");
         if let Some(pos) = path.find(&needle) {
-            root = Some(format!("{}{}", &path[..pos], format!("/{marker}")));
+            root = Some(format!("{}/{marker}", &path[..pos]));
             break;
         }
         let suffix = format!("/{marker}");
@@ -2118,6 +2072,8 @@ fn bundle_root_from_install_path(path: &str) -> Option<String> {
     None
 }
 
+// TODO(phase-2): move candidate path collection to services/package_size.rs
+#[allow(clippy::too_many_lines)]
 async fn collect_candidate_paths(pkg: &SelectedPackage) -> Vec<SizePathCandidate> {
     let desktop_targets = |targets: &mut Vec<SizePathCandidate>| {
         let Some(desktop_file) = pkg.desktop_file.as_deref() else {
@@ -2334,24 +2290,9 @@ async fn resolve_dpkg_owner_from_path(path: &str) -> Option<String> {
 
     for candidate in candidates {
         if let Ok(output) = run_command("dpkg-query", &["-S", &candidate], 10).await {
-            if let Some(owner) = parse_dpkg_owner_output(&output.stdout) {
+            if let Some(owner) = parse_dpkg_owner(&output.stdout) {
                 return Some(owner);
             }
-        }
-    }
-    None
-}
-
-fn parse_dpkg_owner_output(stdout: &str) -> Option<String> {
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("dpkg-query:") {
-            continue;
-        }
-        let (left, _) = trimmed.split_once(':')?;
-        let package = left.split(',').next()?.trim();
-        if !package.is_empty() {
-            return Some(package.to_string());
         }
     }
     None
@@ -2407,8 +2348,7 @@ fn parse_snap_installed_size(text: &str) -> Option<u64> {
         }
         let value = trimmed
             .split_once(':')
-            .map(|(_, right)| right.trim())
-            .unwrap_or("");
+            .map_or("", |(_, right)| right.trim());
         if value.is_empty() {
             continue;
         }
@@ -2440,7 +2380,7 @@ fn parse_decimal_human_size(text: &str) -> Option<u64> {
         _ => return None,
     };
 
-    Some((number * mul) as u64)
+    Some(f64_to_u64_saturating(number * mul))
 }
 
 fn extract_opt_root(path: &str) -> Option<String> {
@@ -2450,21 +2390,6 @@ fn extract_opt_root(path: &str) -> Option<String> {
         return None;
     }
     Some(format!("/opt/{app}"))
-}
-
-fn normalize_path_key(path: &str) -> String {
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() {
-        "/".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn clear_list_box(list: &gtk::Box) {
-    while let Some(child) = list.first_child() {
-        list.remove(&child);
-    }
 }
 
 fn append_size_entry_row(
@@ -2495,20 +2420,8 @@ fn append_size_entry_row(
     path_label.set_xalign(0.0);
 
     let pct = match mode {
-        PercentageMode::RelativeMax => {
-            if max_size > 0 {
-                (entry.size as f64 * 100.0 / max_size as f64).clamp(0.0, 100.0)
-            } else {
-                0.0
-            }
-        }
-        PercentageMode::RelativeTotal => {
-            if total_size > 0 {
-                (entry.size as f64 * 100.0 / total_size as f64).clamp(0.0, 100.0)
-            } else {
-                0.0
-            }
-        }
+        PercentageMode::RelativeMax => percent_f64(entry.size, max_size).clamp(0.0, 100.0),
+        PercentageMode::RelativeTotal => percent_f64(entry.size, total_size).clamp(0.0, 100.0),
     };
     let size_text = format!("{} · {pct:.1}%", format_size(entry.size));
     let value_label = gtk::Label::new(Some(&size_text));
@@ -2587,12 +2500,4 @@ fn resolve_install_path_directory(path: Option<&str>) -> Option<String> {
     }
 
     None
-}
-
-fn open_path_in_file_manager(path: &str) -> Result<(), glib::Error> {
-    let file = gtk::gio::File::for_path(path);
-    gtk::gio::AppInfo::launch_default_for_uri(
-        file.uri().as_str(),
-        None::<&gtk::gio::AppLaunchContext>,
-    )
 }

@@ -1,22 +1,12 @@
 use crate::models::AdapterResult;
+use crate::util::{f64_to_u64_saturating, resolve_in_path};
 use std::fs;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
+
+pub use crate::util::elapsed_ms;
 
 pub fn command_exists(name: &str) -> bool {
     resolve_in_path(name).is_some()
-}
-
-pub fn now_timestamp() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64())
-}
-
-pub fn elapsed_ms(started: &Instant) -> u64 {
-    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 pub fn empty_result<T>(started: Instant, warning: String) -> AdapterResult<T> {
@@ -24,7 +14,6 @@ pub fn empty_result<T>(started: Instant, warning: String) -> AdapterResult<T> {
         items: Vec::new(),
         warnings: vec![warning],
         duration_ms: elapsed_ms(&started),
-        timestamp: now_timestamp(),
     }
 }
 
@@ -77,7 +66,7 @@ pub fn parse_human_size_to_bytes(input: &str) -> Option<u64> {
         _ => return None,
     };
 
-    Some((value * multiplier) as u64)
+    Some(f64_to_u64_saturating(value * multiplier))
 }
 
 pub fn file_size_if_regular(path: &str) -> Option<u64> {
@@ -86,47 +75,6 @@ pub fn file_size_if_regular(path: &str) -> Option<u64> {
         Some(metadata.len())
     } else {
         None
-    }
-}
-
-fn resolve_in_path(binary: &str) -> Option<PathBuf> {
-    if binary.is_empty()
-        || binary.starts_with('-')
-        || binary.contains('/')
-        || !binary
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return None;
-    }
-
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let candidate = dir.join(binary);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(metadata) = fs::metadata(path) else {
-        return false;
-    };
-    if !metadata.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
     }
 }
 

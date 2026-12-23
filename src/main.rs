@@ -1,6 +1,5 @@
 mod adapters;
 mod app;
-mod config;
 mod error;
 mod i18n;
 mod models;
@@ -8,6 +7,7 @@ mod runtime;
 mod services;
 mod subprocess;
 mod ui;
+mod util;
 mod window;
 
 use gtk::prelude::*;
@@ -19,9 +19,7 @@ fn main() -> gtk::glib::ExitCode {
     let _ = &*runtime::RUNTIME;
 
     let app = app::Application::new();
-    let exit = app.run();
-
-    exit
+    app.run()
 }
 
 fn init_logging() {

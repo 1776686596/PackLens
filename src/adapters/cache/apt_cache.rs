@@ -1,75 +1,67 @@
-use std::future::Future;
-
 use crate::adapters::util::command_exists;
 use crate::adapters::CacheAdapter;
 use crate::models::{CacheInfo, CleanupSuggestion, RiskLevel};
 use crate::subprocess::run_command;
+use crate::util::dir_size;
 
 pub struct AptCacheAdapter;
 
 impl CacheAdapter for AptCacheAdapter {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "apt"
     }
 
-    fn list_caches(&self) -> impl Future<Output = Vec<CacheInfo>> + Send {
-        async move {
-            let path = "/var/cache/apt/archives";
-            if !std::path::Path::new(path).exists() {
-                return Vec::new();
-            }
-            let size = dir_size(path);
-            vec![CacheInfo {
-                name: "APT package cache".into(),
-                path: path.into(),
-                size,
-                requires_sudo: true,
-            }]
+    async fn list_caches(&self) -> Vec<CacheInfo> {
+        let path = "/var/cache/apt/archives";
+        if !std::path::Path::new(path).exists() {
+            return Vec::new();
         }
+        vec![CacheInfo {
+            name: "APT package cache".into(),
+            path: path.into(),
+        }]
     }
 
-    fn suggest_cleanups(&self) -> impl Future<Output = Vec<CleanupSuggestion>> + Send {
-        async move {
-            if !command_exists("apt") {
-                return Vec::new();
-            }
-            let mut suggestions = Vec::new();
-
-            let path = "/var/cache/apt/archives";
-            if std::path::Path::new(path).exists() {
-                let size = dir_size(path);
-                if size > 0 {
-                    if let Some(mut s) = CleanupSuggestion::new(
-                        "Clean APT package cache".into(),
-                        size,
-                        "apt clean".into(),
-                        true,
-                        RiskLevel::Safe,
-                    ) {
-                        s.targets.push(path.to_string());
-                        suggestions.push(s);
-                    }
-                }
-            }
-
-            if let Some(bytes) = estimate_apt_autoremove_bytes().await {
-                if bytes > 0 {
-                    if let Some(mut s) = CleanupSuggestion::new(
-                        "Remove unused APT packages (autoremove --purge)".into(),
-                        bytes,
-                        "apt autoremove --purge".into(),
-                        true,
-                        RiskLevel::Moderate,
-                    ) {
-                        s.targets
-                            .push("Unused packages and related configs".to_string());
-                        suggestions.push(s);
-                    }
-                }
-            }
-
-            suggestions
+    async fn suggest_cleanups(&self) -> Vec<CleanupSuggestion> {
+        if !command_exists("apt") {
+            return Vec::new();
         }
+        let mut suggestions = Vec::new();
+
+        let path = "/var/cache/apt/archives";
+        if std::path::Path::new(path).exists() {
+            let size = dir_size(path);
+            if size > 0 {
+                if let Some(mut s) = CleanupSuggestion::new(
+                    "Clean APT package cache".into(),
+                    size,
+                    "apt clean".into(),
+                    true,
+                    RiskLevel::Safe,
+                ) {
+                    s.targets.push(path.to_string());
+                    suggestions.push(s);
+                }
+            }
+        }
+
+        if let Some(bytes) = estimate_apt_autoremove_bytes().await {
+            if bytes > 0 {
+                if let Some(mut s) = CleanupSuggestion::new(
+                    "Remove unused APT packages (autoremove --purge)".into(),
+                    bytes,
+                    "apt autoremove --purge".into(),
+                    true,
+                    RiskLevel::Moderate,
+                ) {
+                    s.targets
+                        .push("Unused packages and related configs".to_string());
+                    suggestions.push(s);
+                }
+            }
+        }
+
+        suggestions
     }
 }
 
@@ -112,15 +104,4 @@ fn parse_apt_simulate_freed_bytes(stdout: &str) -> Option<u64> {
         }
     }
     None
-}
-
-fn dir_size(path: &str) -> u64 {
-    walkdir::WalkDir::new(path)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter_map(|e| e.metadata().ok())
-        .filter(|m| m.is_file())
-        .map(|m| m.len())
-        .sum()
 }

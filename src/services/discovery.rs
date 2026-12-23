@@ -2,11 +2,11 @@ use crate::adapters::apt::AptAdapter;
 use crate::adapters::desktop_file::DesktopFileAdapter;
 use crate::adapters::flatpak::FlatpakAdapter;
 use crate::adapters::snap::SnapAdapter;
-use crate::adapters::PackageAdapter;
+use crate::adapters::BoxedPackageAdapter;
 use crate::models::Package;
 use tokio::task::JoinSet;
 
-fn default_adapters() -> Vec<Box<dyn PackageAdapterBoxed>> {
+fn default_adapters() -> Vec<Box<dyn BoxedPackageAdapter>> {
     vec![
         Box::new(AptAdapter),
         Box::new(SnapAdapter),
@@ -60,6 +60,12 @@ pub async fn discover_all(
             return;
         }
 
+        tracing::info!(
+            "adapter {source} finished: {} items ({} ms)",
+            result.items.len(),
+            result.duration_ms
+        );
+
         let warning_count = result.warnings.len();
         if warning_count > 0 {
             for w in &result.warnings {
@@ -68,7 +74,6 @@ pub async fn discover_all(
         }
 
         let event = DiscoveryEvent {
-            source,
             packages: result.items,
             warnings: result.warnings,
         };
@@ -80,36 +85,8 @@ pub async fn discover_all(
 }
 
 pub struct DiscoveryEvent {
-    pub source: String,
     pub packages: Vec<Package>,
     pub warnings: Vec<String>,
-}
-
-// We need a trait-object-safe wrapper since PackageAdapter uses RPITIT
-trait PackageAdapterBoxed: Send + Sync {
-    fn name(&self) -> &str;
-    fn is_available(&self) -> bool;
-    fn list_packages_boxed(
-        &self,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = crate::models::AdapterResult<Package>> + Send + '_>,
-    >;
-}
-
-impl<T: PackageAdapter> PackageAdapterBoxed for T {
-    fn name(&self) -> &str {
-        PackageAdapter::name(self)
-    }
-    fn is_available(&self) -> bool {
-        PackageAdapter::is_available(self)
-    }
-    fn list_packages_boxed(
-        &self,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = crate::models::AdapterResult<Package>> + Send + '_>,
-    > {
-        Box::pin(self.list_packages())
-    }
 }
 
 #[cfg(test)]
@@ -129,7 +106,7 @@ mod tests {
         sleep_ms: u64,
     }
 
-    impl PackageAdapterBoxed for SleepAdapter {
+    impl BoxedPackageAdapter for SleepAdapter {
         fn name(&self) -> &str {
             self.name
         }
@@ -148,14 +125,13 @@ mod tests {
                     items: Vec::new(),
                     warnings: Vec::new(),
                     duration_ms: self.sleep_ms,
-                    timestamp: 0.0,
                 }
             })
         }
     }
 
     async fn discover_with_adapters(
-        adapters: Vec<Box<dyn PackageAdapterBoxed>>,
+        adapters: Vec<Box<dyn BoxedPackageAdapter>>,
     ) -> Vec<DiscoveryEvent> {
         let token = tokio_util::sync::CancellationToken::new();
         let (tx, rx) = async_channel::bounded::<DiscoveryEvent>(16);
@@ -177,11 +153,10 @@ mod tests {
                 tasks.abort_all();
                 break;
             }
-            let Ok((source, result)) = joined else {
+            let Ok((_source, result)) = joined else {
                 continue;
             };
             let event = DiscoveryEvent {
-                source,
                 packages: result.items,
                 warnings: result.warnings,
             };
@@ -223,7 +198,7 @@ mod tests {
             ])
             .await;
 
-            let elapsed = started.elapsed().as_millis() as u64;
+            let elapsed = crate::util::elapsed_ms(&started);
             assert_eq!(events.len(), 3);
             assert!(
                 elapsed < 600,

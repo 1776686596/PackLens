@@ -7,7 +7,7 @@ use crate::adapters::cache::log_cache::LogCacheAdapter;
 use crate::adapters::cache::npm_cache::NpmCacheAdapter;
 use crate::adapters::cache::pip_cache::PipCacheAdapter;
 use crate::adapters::cache::snap_cache::SnapCacheAdapter;
-use crate::adapters::CacheAdapter;
+use crate::adapters::BoxedCacheAdapter;
 use crate::models::CleanupSuggestion;
 use tokio::task::JoinSet;
 
@@ -18,7 +18,7 @@ pub struct CleanupEvent {
     pub suggestions: Vec<CleanupSuggestion>,
 }
 
-fn default_adapters() -> Vec<Box<dyn CacheAdapterBoxed>> {
+fn default_adapters() -> Vec<Box<dyn BoxedCacheAdapter>> {
     vec![
         Box::new(AptCacheAdapter),
         Box::new(PipCacheAdapter),
@@ -85,24 +85,5 @@ pub async fn scan_all(
         if tx.send(event).await.is_err() {
             return;
         }
-    }
-}
-
-trait CacheAdapterBoxed: Send + Sync {
-    fn name(&self) -> &str;
-    fn suggest_cleanups_boxed(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<CleanupSuggestion>> + Send + '_>>;
-}
-
-impl<T: CacheAdapter> CacheAdapterBoxed for T {
-    fn name(&self) -> &str {
-        CacheAdapter::name(self)
-    }
-    fn suggest_cleanups_boxed(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<CleanupSuggestion>> + Send + '_>>
-    {
-        Box::pin(self.suggest_cleanups())
     }
 }

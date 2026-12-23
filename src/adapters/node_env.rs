@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::fs;
-use std::future::Future;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -25,96 +24,89 @@ struct NpmDep {
 pub struct NodeEnvAdapter;
 
 impl EnvironmentAdapter for NodeEnvAdapter {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         "node"
     }
 
-    fn detect_runtimes(&self) -> impl Future<Output = Vec<RuntimeInfo>> + Send {
-        async move {
-            if !command_exists("node") {
-                return Vec::new();
-            }
-            let output = match run_command("node", &["--version"], 5).await {
-                Ok(o) => o,
-                Err(e) => {
-                    tracing::warn!("node --version: {e}");
-                    return Vec::new();
-                }
-            };
-            let line = first_non_empty_line(&output.stdout, &output.stderr);
-            let version = line.trim_start_matches('v').to_string();
-            if version.is_empty() {
-                return Vec::new();
-            }
-            let path = resolve_path("node").await.unwrap_or_default();
-            vec![RuntimeInfo {
-                language: "node".into(),
-                version,
-                install_method: detect_install_method(&path).into(),
-                path,
-            }]
+    async fn detect_runtimes(&self) -> Vec<RuntimeInfo> {
+        if !command_exists("node") {
+            return Vec::new();
         }
+        let output = match run_command("node", &["--version"], 5).await {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::warn!("node --version: {e}");
+                return Vec::new();
+            }
+        };
+        let line = first_non_empty_line(&output.stdout, &output.stderr);
+        let version = line.trim_start_matches('v').to_string();
+        if version.is_empty() {
+            return Vec::new();
+        }
+        let path = resolve_path("node").await.unwrap_or_default();
+        vec![RuntimeInfo {
+            language: "node".into(),
+            version,
+            install_method: detect_install_method(&path).into(),
+            path,
+        }]
     }
 
-    fn detect_version_managers(&self) -> impl Future<Output = Vec<VersionManagerInfo>> + Send {
-        async move {
-            let home = match std::env::var("HOME") {
-                Ok(h) => h,
-                Err(_) => return Vec::new(),
-            };
-            let nvm_root = Path::new(&home).join(".nvm");
-            let node_versions_dir = nvm_root.join("versions/node");
-            if !node_versions_dir.exists() {
-                return Vec::new();
-            }
-
-            let versions = read_nvm_versions_from_dir(&node_versions_dir, &nvm_root);
-            if versions.is_empty() {
-                return Vec::new();
-            }
-
-            vec![VersionManagerInfo {
-                name: "nvm".into(),
-                managed_versions: versions,
-                path: nvm_root.to_string_lossy().into_owned(),
-            }]
+    async fn detect_version_managers(&self) -> Vec<VersionManagerInfo> {
+        let Ok(home) = std::env::var("HOME") else {
+            return Vec::new();
+        };
+        let nvm_root = Path::new(&home).join(".nvm");
+        let node_versions_dir = nvm_root.join("versions/node");
+        if !node_versions_dir.exists() {
+            return Vec::new();
         }
+
+        let versions = read_nvm_versions_from_dir(&node_versions_dir, &nvm_root);
+        if versions.is_empty() {
+            return Vec::new();
+        }
+
+        vec![VersionManagerInfo {
+            name: "nvm".into(),
+            managed_versions: versions,
+            path: nvm_root.to_string_lossy().into_owned(),
+        }]
     }
 
-    fn list_global_packages(&self) -> impl Future<Output = Vec<GlobalPackageInfo>> + Send {
-        async move {
-            if !command_exists("npm") {
+    async fn list_global_packages(&self) -> Vec<GlobalPackageInfo> {
+        if !command_exists("npm") {
+            return Vec::new();
+        }
+        let output = match run_command("npm", &["list", "-g", "--json", "--depth=0"], 5).await {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::warn!("npm list -g: {e}");
                 return Vec::new();
             }
-            let output = match run_command("npm", &["list", "-g", "--json", "--depth=0"], 5).await {
-                Ok(o) => o,
-                Err(e) => {
-                    tracing::warn!("npm list -g: {e}");
-                    return Vec::new();
-                }
-            };
-            let parsed: NpmList = match serde_json::from_str(&output.stdout) {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!("npm json parse: {e}");
-                    return Vec::new();
-                }
-            };
-            let mut pkgs: Vec<GlobalPackageInfo> = parsed
-                .dependencies
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|(name, dep)| {
-                    dep.version.map(|v| GlobalPackageInfo {
-                        manager: "npm".into(),
-                        name,
-                        version: v,
-                    })
+        };
+        let parsed: NpmList = match serde_json::from_str(&output.stdout) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("npm json parse: {e}");
+                return Vec::new();
+            }
+        };
+        let mut pkgs: Vec<GlobalPackageInfo> = parsed
+            .dependencies
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(name, dep)| {
+                dep.version.map(|v| GlobalPackageInfo {
+                    manager: "npm".into(),
+                    name,
+                    version: v,
                 })
-                .collect();
-            pkgs.sort_by(|a, b| a.name.cmp(&b.name));
-            pkgs
-        }
+            })
+            .collect();
+        pkgs.sort_by(|a, b| a.name.cmp(&b.name));
+        pkgs
     }
 }
 

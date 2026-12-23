@@ -2,7 +2,7 @@ use crate::adapters::java_env::JavaEnvAdapter;
 use crate::adapters::node_env::NodeEnvAdapter;
 use crate::adapters::python_env::PythonEnvAdapter;
 use crate::adapters::rust_env::RustEnvAdapter;
-use crate::adapters::EnvironmentAdapter;
+use crate::adapters::BoxedEnvironmentAdapter;
 use crate::models::{GlobalPackageInfo, RuntimeInfo, VersionManagerInfo};
 
 pub struct EnvEvent {
@@ -16,7 +16,7 @@ pub async fn scan_all(
     tx: async_channel::Sender<EnvEvent>,
     token: tokio_util::sync::CancellationToken,
 ) {
-    let adapters: Vec<Box<dyn EnvAdapterBoxed>> = vec![
+    let adapters: Vec<Box<dyn BoxedEnvironmentAdapter>> = vec![
         Box::new(PythonEnvAdapter),
         Box::new(NodeEnvAdapter),
         Box::new(RustEnvAdapter),
@@ -55,41 +55,5 @@ pub async fn scan_all(
         if tx.send(event).await.is_err() {
             return;
         }
-    }
-}
-
-trait EnvAdapterBoxed: Send + Sync {
-    fn name(&self) -> &str;
-    fn detect_runtimes_boxed(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<RuntimeInfo>> + Send + '_>>;
-    fn detect_version_managers_boxed(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<VersionManagerInfo>> + Send + '_>>;
-    fn list_global_packages_boxed(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<GlobalPackageInfo>> + Send + '_>>;
-}
-
-impl<T: EnvironmentAdapter> EnvAdapterBoxed for T {
-    fn name(&self) -> &str {
-        EnvironmentAdapter::name(self)
-    }
-    fn detect_runtimes_boxed(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<RuntimeInfo>> + Send + '_>> {
-        Box::pin(self.detect_runtimes())
-    }
-    fn detect_version_managers_boxed(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<VersionManagerInfo>> + Send + '_>>
-    {
-        Box::pin(self.detect_version_managers())
-    }
-    fn list_global_packages_boxed(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<GlobalPackageInfo>> + Send + '_>>
-    {
-        Box::pin(self.list_global_packages())
     }
 }

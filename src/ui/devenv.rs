@@ -6,7 +6,9 @@ use crate::i18n::{pick, Language};
 use crate::runtime;
 use crate::services::environment;
 
-pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw::NavigationPage {
+// TODO(phase-2): split devenv page rendering helpers
+#[allow(clippy::too_many_lines)]
+pub fn build(token: &tokio_util::sync::CancellationToken, lang: Language) -> adw::NavigationPage {
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
 
     let spinner = gtk::Spinner::new();
@@ -109,6 +111,9 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
                     .title(glib::markup_escape_text(&vm.name))
                     .subtitle(glib::markup_escape_text(&versions_str))
                     .build();
+                if !vm.path.is_empty() {
+                    row.set_tooltip_text(Some(&vm.path));
+                }
                 group.add(&row);
             }
 

@@ -1,9 +1,9 @@
-use adw::prelude::*;
-use adw::subclass::prelude::*;
 use gtk::{gio, glib};
 
 mod imp {
-    use super::*;
+    use adw::prelude::*;
+    use adw::subclass::prelude::*;
+    use gtk::{gio, glib};
 
     #[derive(Default)]
     pub struct Application;
@@ -44,6 +44,12 @@ glib::wrapper! {
     pub struct Application(ObjectSubclass<imp::Application>)
         @extends adw::Application, gtk::Application, gio::Application,
         @implements gio::ActionGroup, gio::ActionMap;
+}
+
+impl Default for Application {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Application {

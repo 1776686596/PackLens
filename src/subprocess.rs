@@ -176,7 +176,10 @@ mod tests {
         let trusted = build_trusted_path();
         let dirs: Vec<PathBuf> = std::env::split_paths(&trusted).collect();
         for (idx, expected) in SYSTEM_TRUSTED_DIRS.iter().enumerate() {
-            assert_eq!(dirs.get(idx).map(PathBuf::as_path), Some(Path::new(expected)));
+            assert_eq!(
+                dirs.get(idx).map(PathBuf::as_path),
+                Some(Path::new(expected))
+            );
         }
     }
 }
