@@ -1,11 +1,11 @@
 # PackLens
 
 <p align="center">
-  <img src="static/packlens-hero.png" alt="PackLens software inventory, disk cleanup, and process inspection overview" width="100%">
+  <img src="static/packlens-hero.png" alt="PackLens software inventory, dev environment, and disk cleanup overview" width="100%">
 </p>
 
 <p align="center">
-  <strong>Native Linux software inventory, disk cleanup, and process inspection.</strong>
+  <strong>Native Linux software inventory, dev environment, and disk cleanup.</strong>
 </p>
 
 <p align="center">
@@ -16,7 +16,7 @@
 </p>
 
 PackLens 是一个 Linux 原生 GUI 工具。它把常见软件来源（apt/snap/flatpak/桌面入口）、
-开发环境（Python/Node/Rust/Java）、磁盘/缓存清理和后台进程检查整合到一个应用里，
+开发环境（Python/Node/Rust/Java）和磁盘/缓存清理整合到一个应用里，
 方便快速定位“装了什么、占用多大、装在哪、怎么清理或卸载”。
 
 ## 截图
@@ -50,9 +50,6 @@ PackLens 是一个 Linux 原生 GUI 工具。它把常见软件来源（apt/snap
   - 生成清理建议并标注风险等级（apt/pip/npm/conda/cargo/docker 等）
   - 支持复制清理命令
   - 支持在应用内执行“无需 sudo”的清理项（需要 sudo 的会提示复制到终端执行）
-- 进程管理
-  - 展示内存/交换分区占用
-  - 扫描后台进程并选择结束，释放内存（权限不足的进程可能无法结束）
 
 
 ## 系统要求

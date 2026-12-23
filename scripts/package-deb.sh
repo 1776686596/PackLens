@@ -78,8 +78,8 @@ Maintainer: PackLens contributors <noreply@github.com>
 Depends: libgtk-4-1 (>= 4.12), libadwaita-1-0 (>= 1.4), xdg-utils
 Conflicts: softmgr
 Replaces: softmgr
-Description: Native Linux software inventory, disk cleanup, and process inspection tool
- A native GNOME/GTK4 app for package discovery, cleanup, disk analysis, and process inspection.
+Description: Native Linux software inventory, dev environment, and disk cleanup tool
+ A native GNOME/GTK4 app for package discovery, dev environment overview, disk analysis, and cache cleanup.
 EOF
 
 dpkg-deb --build --root-owner-group "$STAGE_DIR" "$DEB_PATH"

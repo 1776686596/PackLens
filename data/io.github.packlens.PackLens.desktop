@@ -2,11 +2,11 @@
 Type=Application
 Name[zh_CN]=PackLens
 Name=PackLens
-Comment=Native Linux software inventory, disk cleanup, and process inspection
-Comment[zh_CN]=Linux 软件全景、磁盘清理与进程检查工具
+Comment=Native Linux software inventory, dev environment, and disk cleanup
+Comment[zh_CN]=Linux 软件全景、开发环境与磁盘清理工具
 Exec=packlens
 Icon=io.github.packlens.PackLens
 Categories=System;PackageManager;
-Keywords=software;package;manager;cleanup;disk;process;
+Keywords=software;package;manager;cleanup;disk;devenv;
 Terminal=false
 StartupNotify=true

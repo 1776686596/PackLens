@@ -2,7 +2,7 @@
 name = "packlens"
 version = "0.1.2"
 edition = "2021"
-description = "Native Linux software inventory, disk cleanup, and process inspection tool"
+description = "Native Linux software inventory, dev environment, and disk cleanup tool"
 license = "GPL-3.0-or-later"
 
 [[bin]]

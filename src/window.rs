@@ -14,17 +14,10 @@ enum PageId {
     DevEnv,
     Disk,
     Cleanup,
-    Process,
 }
 
 impl PageId {
-    const ALL: [Self; 5] = [
-        Self::Panorama,
-        Self::DevEnv,
-        Self::Disk,
-        Self::Cleanup,
-        Self::Process,
-    ];
+    const ALL: [Self; 4] = [Self::Panorama, Self::DevEnv, Self::Disk, Self::Cleanup];
 
     fn from_index(index: i32) -> Option<Self> {
         match index {
@@ -32,7 +25,6 @@ impl PageId {
             1 => Some(Self::DevEnv),
             2 => Some(Self::Disk),
             3 => Some(Self::Cleanup),
-            4 => Some(Self::Process),
             _ => None,
         }
     }
@@ -43,7 +35,6 @@ impl PageId {
             Self::DevEnv => "devenv",
             Self::Disk => "disk",
             Self::Cleanup => "cleanup",
-            Self::Process => "process",
         }
     }
 
@@ -53,7 +44,6 @@ impl PageId {
             Self::DevEnv => pick(lang, "开发环境", "Dev Environment"),
             Self::Disk => pick(lang, "磁盘分析", "Disk Analysis"),
             Self::Cleanup => pick(lang, "清理助手", "Cleanup Assistant"),
-            Self::Process => pick(lang, "进程管理", "Process Manager"),
         }
     }
 
@@ -63,7 +53,6 @@ impl PageId {
             Self::DevEnv => crate::ui::devenv::build(token, lang),
             Self::Disk => crate::ui::disk::build(token, lang),
             Self::Cleanup => crate::ui::cleanup::build(token, lang),
-            Self::Process => crate::ui::process_manager::build(token, lang),
         }
     }
 }
