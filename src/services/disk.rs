@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -25,12 +25,91 @@ pub struct FolderUsage {
     pub is_dir: bool,
 }
 
+/// Compact directory-only tree node (~40 bytes + short segment name).
+/// Storing only directories instead of millions of individual files cuts
+/// Disk Analysis memory usage by >95% while keeping recursive directory sizes exact.
+pub struct DirNode {
+    pub name: Box<str>,
+    pub total_size: u64,
+    pub first_child: u32,
+    pub next_sibling: u32,
+    pub direct_children: u32,
+}
+
+pub const NO_NODE: u32 = u32::MAX;
+
+pub struct RootSubtree {
+    pub root_path: String,
+    pub nodes: Vec<DirNode>,
+}
+
+impl RootSubtree {
+    pub fn find_node(&self, normalized_path: &str) -> Option<u32> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        if normalized_path == self.root_path {
+            return Some(0);
+        }
+
+        let rest = if self.root_path == "/" {
+            normalized_path.strip_prefix('/')?
+        } else {
+            let tail = normalized_path.strip_prefix(self.root_path.as_str())?;
+            tail.strip_prefix('/')?
+        };
+
+        let mut current = 0_u32;
+        for segment in rest.split('/').filter(|s| !s.is_empty()) {
+            let mut child = self.nodes[current as usize].first_child;
+            let mut matched = None;
+            while child != NO_NODE {
+                let node = &self.nodes[child as usize];
+                if node.name.as_ref() == segment {
+                    matched = Some(child);
+                    break;
+                }
+                child = node.next_sibling;
+            }
+            current = matched?;
+        }
+        Some(current)
+    }
+
+    pub fn node(&self, idx: u32) -> &DirNode {
+        &self.nodes[idx as usize]
+    }
+
+    pub fn direct_subdirs(&self, normalized_path: &str, node_idx: u32) -> Vec<FolderUsage> {
+        let mut out = Vec::new();
+        let mut child = self.nodes[node_idx as usize].first_child;
+        while child != NO_NODE {
+            let node = &self.nodes[child as usize];
+            if node.total_size > 0 {
+                let path = if normalized_path == "/" {
+                    format!("/{}", node.name)
+                } else {
+                    format!("{normalized_path}/{}", node.name)
+                };
+                out.push(FolderUsage {
+                    name: node.name.to_string(),
+                    path,
+                    size: node.total_size,
+                    is_dir: true,
+                });
+            }
+            child = node.next_sibling;
+        }
+        out
+    }
+}
+
 pub struct DiskSnapshot {
     pub scan_id: u64,
     pub is_final: bool,
     pub caches: Vec<CacheInfo>,
     pub roots: Vec<String>,
-    pub folder_usage: HashMap<String, Vec<FolderUsage>>,
+    pub subtrees: Vec<Arc<RootSubtree>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -108,7 +187,7 @@ pub async fn scan_all(
         roots_done: 0,
         completed_ms_total: 0,
         completed_count: 0,
-        folder_usage: HashMap::new(),
+        subtrees: Vec::new(),
     };
 
     for (idx, root) in fast_roots.iter().enumerate() {
@@ -117,17 +196,17 @@ pub async fn scan_all(
         }
         let is_last_fast = idx + 1 == fast_roots.len();
         let is_final = is_last_fast && !include_root_fs;
-        let folder_usage = if is_final {
-            std::mem::take(&mut state.folder_usage)
+        let subtrees = if is_final {
+            std::mem::take(&mut state.subtrees)
         } else {
-            state.folder_usage.clone()
+            state.subtrees.clone()
         };
         let event = DiskSnapshot {
             scan_id,
             is_final,
             caches: all_caches.clone(),
             roots: roots.clone(),
-            folder_usage,
+            subtrees,
         };
         if tx.send(DiskEvent::Snapshot(event)).await.is_err() {
             return;
@@ -140,7 +219,7 @@ pub async fn scan_all(
             is_final: true,
             caches: all_caches.clone(),
             roots: roots.clone(),
-            folder_usage: HashMap::new(),
+            subtrees: Vec::new(),
         };
         if tx.send(DiskEvent::Snapshot(event)).await.is_err() {
             return;
@@ -157,7 +236,7 @@ pub async fn scan_all(
             is_final: true,
             caches: all_caches,
             roots,
-            folder_usage: state.folder_usage,
+            subtrees: state.subtrees,
         };
         let _ = tx.send(DiskEvent::Snapshot(final_event)).await;
     }
@@ -181,7 +260,7 @@ struct RootScanState {
     roots_done: u32,
     completed_ms_total: u64,
     completed_count: u32,
-    folder_usage: HashMap<String, Vec<FolderUsage>>,
+    subtrees: Vec<Arc<RootSubtree>>,
 }
 
 async fn scan_caches_concurrent(
@@ -277,7 +356,7 @@ async fn analyze_root_into(
     let total_roots = state.total_roots;
 
     let analyzed = tokio::task::spawn_blocking(move || {
-        analyze_tree_entries(&root_for_worker, &token_for_worker, |p| {
+        let subtree = analyze_tree_entries(&root_for_worker, &token_for_worker, |p| {
             let eta_ms = avg_root_ms
                 .map(|avg| avg.saturating_mul(u64::from(total_roots.saturating_sub(roots_done))));
             let _ = tx_for_progress.try_send(DiskEvent::Progress(DiskProgress {
@@ -290,27 +369,25 @@ async fn analyze_root_into(
                 elapsed_ms: elapsed_ms(&started),
                 eta_ms,
             }));
-        })
+        });
+        trim_heap_memory();
+        subtree
     })
     .await
     .unwrap_or_else(|e| {
         tracing::warn!("disk analyzer worker failed: {e}");
-        HashMap::new()
+        None
     });
 
     if token.is_cancelled() {
         return false;
     }
 
-    for (parent, mut children) in analyzed {
-        let entry = state.folder_usage.entry(parent).or_default();
-        if entry.is_empty() {
-            sort_and_dedup_vec(&mut children);
-            *entry = children;
-        } else {
-            entry.append(&mut children);
-            sort_and_dedup_vec(entry);
-        }
+    if let Some(subtree) = analyzed {
+        state
+            .subtrees
+            .retain(|existing| existing.root_path != subtree.root_path);
+        state.subtrees.push(Arc::new(subtree));
     }
 
     state.completed_ms_total = state
@@ -348,25 +425,74 @@ struct WorkQueue {
     finished: bool,
 }
 
-struct DirScanChunk {
+struct DirSummary {
     dir_path: PathBuf,
     direct_bytes: u64,
-    files: Vec<FolderUsage>,
+    direct_file_count: u32,
 }
+
+/// Read only the direct regular files of a single directory on demand.
+pub fn list_direct_files(dir_path: &str) -> Vec<FolderUsage> {
+    let dir_prefix = normalize_path(dir_path);
+    let Ok(read_dir) = std::fs::read_dir(&dir_prefix) else {
+        return Vec::new();
+    };
+
+    let mut files = Vec::new();
+    for entry in read_dir.filter_map(Result::ok) {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let size = file_disk_usage_bytes(&metadata);
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = if dir_prefix == "/" {
+            format!("/{name}")
+        } else {
+            format!("{dir_prefix}/{name}")
+        };
+        files.push(FolderUsage {
+            name,
+            path,
+            size,
+            is_dir: false,
+        });
+    }
+    files
+}
+
+/// Ask glibc to return unused arena memory to the OS after large temporary scans.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn trim_heap_memory() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> libc::c_int;
+    }
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn trim_heap_memory() {}
 
 pub fn analyze_tree_entries(
     root: &str,
     token: &CancellationToken,
     mut on_progress: impl FnMut(AnalyzeProgress),
-) -> HashMap<String, Vec<FolderUsage>> {
+) -> Option<RootSubtree> {
     if token.is_cancelled() {
-        return HashMap::new();
+        return None;
     }
 
     let root = normalize_path(root);
     let root_path = PathBuf::from(&root);
     if !root_path.is_dir() {
-        return HashMap::new();
+        return None;
     }
 
     let worker_count = std::thread::available_parallelism()
@@ -436,26 +562,22 @@ pub fn analyze_tree_entries(
     });
 
     if token.is_cancelled() {
-        return HashMap::new();
+        return None;
     }
 
     let total_dirs: usize = worker_results.iter().map(Vec::len).sum();
-    let mut direct_dir_sizes: HashMap<PathBuf, u64> = HashMap::with_capacity(total_dirs + 1);
-    let mut files_by_parent: HashMap<PathBuf, Vec<FolderUsage>> =
-        HashMap::with_capacity(total_dirs);
-    direct_dir_sizes.insert(root_path.clone(), 0);
+    let mut dir_info: HashMap<PathBuf, (u64, u32)> = HashMap::with_capacity(total_dirs + 1);
+    dir_info.insert(root_path.clone(), (0, 0));
 
     for chunks in worker_results {
         for chunk in chunks {
-            direct_dir_sizes.insert(chunk.dir_path.clone(), chunk.direct_bytes);
-            if !chunk.files.is_empty() {
-                files_by_parent.insert(chunk.dir_path, chunk.files);
-            }
+            let entry = dir_info.entry(chunk.dir_path).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(chunk.direct_bytes);
+            entry.1 = entry.1.saturating_add(chunk.direct_file_count);
         }
     }
 
-    let total_dir_sizes = rollup_directory_sizes(&root_path, direct_dir_sizes);
-    assemble_children_map(&root, &root_path, total_dir_sizes, files_by_parent)
+    Some(build_compact_subtree(&root, &root_path, dir_info))
 }
 
 fn scan_worker_loop(
@@ -465,9 +587,9 @@ fn scan_worker_loop(
     cvar: &Condvar,
     scanned_files: &AtomicU64,
     idle_workers: &AtomicUsize,
-) -> Vec<DirScanChunk> {
+) -> Vec<DirSummary> {
     let mut local_stack: Vec<PathBuf> = Vec::new();
-    let mut local_results: Vec<DirScanChunk> = Vec::new();
+    let mut local_results: Vec<DirSummary> = Vec::new();
     let mut is_active = false;
 
     loop {
@@ -516,16 +638,16 @@ fn scan_worker_loop(
             }
         };
 
-        let (direct_bytes, files, mut subdirs, file_count) =
+        let (direct_bytes, direct_file_count, mut subdirs) =
             scan_single_directory(scan_root, &dir_path, token);
 
-        if file_count > 0 {
-            scanned_files.fetch_add(file_count, Ordering::Relaxed);
+        if direct_file_count > 0 {
+            scanned_files.fetch_add(u64::from(direct_file_count), Ordering::Relaxed);
         }
-        local_results.push(DirScanChunk {
+        local_results.push(DirSummary {
             dir_path,
             direct_bytes,
-            files,
+            direct_file_count,
         });
 
         if subdirs.is_empty() {
@@ -560,16 +682,14 @@ fn scan_single_directory(
     scan_root: &str,
     dir_path: &Path,
     token: &CancellationToken,
-) -> (u64, Vec<FolderUsage>, Vec<PathBuf>, u64) {
+) -> (u64, u32, Vec<PathBuf>) {
     let Ok(read_dir) = std::fs::read_dir(dir_path) else {
-        return (0, Vec::new(), Vec::new(), 0);
+        return (0, 0, Vec::new());
     };
 
-    let dir_prefix = normalize_path(dir_path.to_string_lossy().as_ref());
     let mut direct_bytes = 0_u64;
-    let mut files = Vec::new();
+    let mut direct_file_count = 0_u32;
     let mut subdirs = Vec::new();
-    let mut file_count = 0_u64;
 
     for entry in read_dir.filter_map(Result::ok) {
         if token.is_cancelled() {
@@ -593,40 +713,27 @@ fn scan_single_directory(
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
-        let size = file_disk_usage_bytes(&metadata);
-        direct_bytes = direct_bytes.saturating_add(size);
-        file_count = file_count.saturating_add(1);
-
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let full_path = if dir_prefix == "/" {
-            format!("/{name}")
-        } else {
-            format!("{dir_prefix}/{name}")
-        };
-        files.push(FolderUsage {
-            name,
-            path: full_path,
-            size,
-            is_dir: false,
-        });
+        direct_bytes = direct_bytes.saturating_add(file_disk_usage_bytes(&metadata));
+        direct_file_count = direct_file_count.saturating_add(1);
     }
 
-    (direct_bytes, files, subdirs, file_count)
+    (direct_bytes, direct_file_count, subdirs)
 }
 
-fn rollup_directory_sizes(
+fn build_compact_subtree(
+    root: &str,
     root_path: &Path,
-    mut sizes: HashMap<PathBuf, u64>,
-) -> HashMap<PathBuf, u64> {
+    mut dir_info: HashMap<PathBuf, (u64, u32)>,
+) -> RootSubtree {
     // Ensure intermediate ancestors exist so bottom-up aggregation reaches root_path.
-    let existing: Vec<PathBuf> = sizes.keys().cloned().collect();
+    let existing: Vec<PathBuf> = dir_info.keys().cloned().collect();
     for dir in existing {
         let mut cursor = dir.parent();
         while let Some(parent) = cursor {
-            if !parent.starts_with(root_path) || sizes.contains_key(parent) {
+            if !parent.starts_with(root_path) || dir_info.contains_key(parent) {
                 break;
             }
-            sizes.insert(parent.to_path_buf(), 0);
+            dir_info.insert(parent.to_path_buf(), (0, 0));
             if parent == root_path {
                 break;
             }
@@ -634,70 +741,90 @@ fn rollup_directory_sizes(
         }
     }
 
-    let mut dirs_by_depth: Vec<(usize, PathBuf)> = sizes
+    // Bottom-up rollup of total_size.
+    let mut dirs_by_depth: Vec<(usize, PathBuf)> = dir_info
         .keys()
         .filter(|dir| dir.as_path() != root_path)
         .map(|dir| (dir.components().count(), dir.clone()))
         .collect();
     dirs_by_depth.sort_by(|a, b| b.0.cmp(&a.0));
 
-    for (_, dir) in dirs_by_depth {
-        let size = sizes.get(&dir).copied().unwrap_or(0);
+    for (_, dir) in &dirs_by_depth {
+        let size = dir_info.get(dir).map_or(0, |v| v.0);
         if size == 0 {
             continue;
         }
         if let Some(parent) = dir.parent() {
             if parent.starts_with(root_path) {
-                let entry = sizes.entry(parent.to_path_buf()).or_insert(0);
-                *entry = entry.saturating_add(size);
+                let entry = dir_info.entry(parent.to_path_buf()).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(size);
             }
         }
     }
 
-    sizes
-}
+    // Allocate compact nodes ONLY for root and non-empty directories (`total_size > 0`).
+    let non_empty_count = dir_info
+        .iter()
+        .filter(|(p, (sz, _))| p.as_path() == root_path || *sz > 0)
+        .count();
+    let mut path_to_idx: HashMap<PathBuf, u32> = HashMap::with_capacity(non_empty_count);
+    let mut nodes: Vec<DirNode> = Vec::with_capacity(non_empty_count);
 
-fn assemble_children_map(
-    root: &str,
-    root_path: &Path,
-    dir_sizes: HashMap<PathBuf, u64>,
-    files_by_parent: HashMap<PathBuf, Vec<FolderUsage>>,
-) -> HashMap<String, Vec<FolderUsage>> {
-    let mut children_by_parent: HashMap<String, Vec<FolderUsage>> = HashMap::new();
+    let (root_size, root_files) = dir_info.get(root_path).copied().unwrap_or((0, 0));
+    path_to_idx.insert(root_path.to_path_buf(), 0);
+    nodes.push(DirNode {
+        name: display_name(root).into_boxed_str(),
+        total_size: root_size,
+        first_child: NO_NODE,
+        next_sibling: NO_NODE,
+        direct_children: root_files,
+    });
 
-    for (dir_path, size) in dir_sizes {
-        if dir_path == root_path || size == 0 {
+    // Iterate top-down (reverse of `dirs_by_depth`) so parents always exist before children.
+    for (_, dir) in dirs_by_depth.into_iter().rev() {
+        let (size, file_count) = dir_info.get(&dir).copied().unwrap_or((0, 0));
+        if size == 0 {
             continue;
         }
-        let Some(parent) = dir_path
-            .parent()
-            .and_then(|v| v.to_str())
-            .map(normalize_path)
-        else {
+        let Some(parent) = dir.parent() else {
             continue;
         };
-        let dir_str = normalize_path(dir_path.to_string_lossy().as_ref());
-        children_by_parent
-            .entry(parent)
-            .or_default()
-            .push(FolderUsage {
-                name: display_name(&dir_str),
-                path: dir_str,
-                size,
-                is_dir: true,
-            });
+        let Some(&parent_idx) = path_to_idx.get(parent) else {
+            continue;
+        };
+        let Ok(node_idx) = u32::try_from(nodes.len()) else {
+            break;
+        };
+
+        let seg = dir
+            .file_name()
+            .and_then(|v| v.to_str())
+            .filter(|v| !v.is_empty())
+            .map_or_else(
+                || dir.to_string_lossy().into_owned().into_boxed_str(),
+                |s| s.to_string().into_boxed_str(),
+            );
+
+        let prev_first = nodes[parent_idx as usize].first_child;
+        nodes[parent_idx as usize].first_child = node_idx;
+        nodes[parent_idx as usize].direct_children =
+            nodes[parent_idx as usize].direct_children.saturating_add(1);
+
+        nodes.push(DirNode {
+            name: seg,
+            total_size: size,
+            first_child: NO_NODE,
+            next_sibling: prev_first,
+            direct_children: file_count,
+        });
+        path_to_idx.insert(dir, node_idx);
     }
 
-    for (parent_path, mut files) in files_by_parent {
-        let parent_str = normalize_path(parent_path.to_string_lossy().as_ref());
-        children_by_parent
-            .entry(parent_str)
-            .or_default()
-            .append(&mut files);
+    nodes.shrink_to_fit();
+    RootSubtree {
+        root_path: root.to_string(),
+        nodes,
     }
-
-    children_by_parent.entry(root.to_string()).or_default();
-    children_by_parent
 }
 
 fn prune_nested_roots(roots: &[String]) -> Vec<String> {
@@ -776,16 +903,6 @@ fn should_skip_path(scan_root: &str, path: &Path) -> bool {
         .any(|prefix| raw == *prefix || raw.starts_with(&format!("{prefix}/")))
 }
 
-fn sort_and_dedup_vec(children: &mut Vec<FolderUsage>) {
-    children.sort_by(|a, b| {
-        b.size
-            .cmp(&a.size)
-            .then_with(|| b.is_dir.cmp(&a.is_dir))
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    children.dedup_by(|a, b| a.path == b.path && a.is_dir == b.is_dir);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -803,17 +920,26 @@ mod tests {
     }
 
     #[test]
-    fn rollup_directory_sizes_aggregates_bottom_up() {
+    fn build_compact_subtree_aggregates_bottom_up() {
         let root = Path::new("/home/u");
         let mut direct = HashMap::new();
-        direct.insert(PathBuf::from("/home/u"), 10);
-        direct.insert(PathBuf::from("/home/u/a/b"), 100);
-        direct.insert(PathBuf::from("/home/u/a/c"), 50);
+        direct.insert(PathBuf::from("/home/u"), (10, 1));
+        direct.insert(PathBuf::from("/home/u/a/b"), (100, 2));
+        direct.insert(PathBuf::from("/home/u/a/c"), (50, 1));
 
-        let rolled = rollup_directory_sizes(root, direct);
-        assert_eq!(rolled.get(Path::new("/home/u/a/b")), Some(&100));
-        assert_eq!(rolled.get(Path::new("/home/u/a")), Some(&150));
-        assert_eq!(rolled.get(Path::new("/home/u")), Some(&160));
+        let tree = build_compact_subtree("/home/u", root, direct);
+        assert_eq!(
+            tree.node(tree.find_node("/home/u/a/b").unwrap()).total_size,
+            100
+        );
+        assert_eq!(
+            tree.node(tree.find_node("/home/u/a").unwrap()).total_size,
+            150
+        );
+        assert_eq!(
+            tree.node(tree.find_node("/home/u").unwrap()).total_size,
+            160
+        );
     }
 
     #[test]
@@ -829,20 +955,23 @@ mod tests {
         let token = CancellationToken::new();
         let root_str = normalize_path(tmp.to_string_lossy().as_ref());
         let mut last_count = 0_u64;
-        let map = analyze_tree_entries(&root_str, &token, |p| last_count = p.scanned_files);
+        let subtree = analyze_tree_entries(&root_str, &token, |p| last_count = p.scanned_files)
+            .expect("subtree");
+        let direct_files = list_direct_files(&root_str);
 
         let _ = std::fs::remove_dir_all(&tmp);
 
         assert_eq!(last_count, 3);
-        let root_children = map.get(&root_str).expect("root children");
-        assert!(root_children
-            .iter()
-            .any(|c| !c.is_dir && c.name == "root.bin" && c.size > 0));
-        assert!(root_children
+        let root_subdirs = subtree.direct_subdirs(&root_str, 0);
+        assert!(root_subdirs
             .iter()
             .any(|c| c.is_dir && c.name == "sub_a" && c.size > 0));
-        assert!(root_children
+        assert!(root_subdirs
             .iter()
             .any(|c| c.is_dir && c.name == "sub_b" && c.size > 0));
+        assert!(direct_files
+            .iter()
+            .any(|f| !f.is_dir && f.name == "root.bin" && f.size > 0));
+        assert_eq!(subtree.node(0).direct_children, 3);
     }
 }

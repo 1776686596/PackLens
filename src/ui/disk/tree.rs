@@ -1,20 +1,35 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::i18n::{pick, Language};
 use crate::services::disk;
 use crate::util::{display_name, normalize_path};
 
 pub(super) struct DiskDataset {
-    pub(super) children_map: HashMap<String, Vec<disk::FolderUsage>>,
+    pub(super) subtrees: Vec<Arc<disk::RootSubtree>>,
     pub(super) roots: Vec<String>,
     pub(super) root_labels: HashMap<String, String>,
 }
 
 impl DiskDataset {
     pub(super) fn from_snapshot(snapshot: disk::DiskSnapshot, lang: Language) -> Option<Self> {
-        if snapshot.folder_usage.is_empty() || snapshot.folder_usage.values().all(Vec::is_empty) {
+        if snapshot.subtrees.is_empty()
+            || snapshot
+                .subtrees
+                .iter()
+                .all(|tree| tree.nodes.is_empty() || tree.node(0).total_size == 0)
+        {
             return None;
         }
+
+        let mut subtrees = snapshot.subtrees;
+        // Prefer more specific (longer) roots first during path lookup.
+        subtrees.sort_by(|a, b| {
+            b.root_path
+                .len()
+                .cmp(&a.root_path.len())
+                .then_with(|| a.root_path.cmp(&b.root_path))
+        });
 
         let mut roots = snapshot.roots;
         roots.sort();
@@ -37,20 +52,39 @@ impl DiskDataset {
         }
 
         Some(Self {
-            children_map: snapshot.folder_usage,
+            subtrees,
             roots,
             root_labels,
         })
     }
 
+    pub(super) fn find_node(&self, normalized_path: &str) -> Option<(&disk::RootSubtree, u32)> {
+        for tree in &self.subtrees {
+            if let Some(idx) = tree.find_node(normalized_path) {
+                return Some((tree.as_ref(), idx));
+            }
+        }
+        None
+    }
+
+    pub(super) fn dir_total_size(&self, normalized_path: &str) -> u64 {
+        self.find_node(normalized_path)
+            .map_or(0, |(tree, idx)| tree.node(idx).total_size)
+    }
+
+    pub(super) fn direct_subdirs(&self, normalized_path: &str) -> Option<Vec<disk::FolderUsage>> {
+        let (tree, idx) = self.find_node(normalized_path)?;
+        Some(tree.direct_subdirs(normalized_path, idx))
+    }
+
     pub(super) fn child_count(&self, path: &str) -> Option<usize> {
-        self.children_map.get(&normalize_path(path)).map(Vec::len)
+        let normalized = normalize_path(path);
+        self.find_node(&normalized)
+            .map(|(tree, idx)| tree.node(idx).direct_children as usize)
     }
 
     pub(super) fn contains_path(&self, path: &str) -> bool {
-        path == "/"
-            || self.children_map.contains_key(path)
-            || self.roots.iter().any(|root| root == path)
+        path == "/" || self.find_node(path).is_some() || self.roots.iter().any(|root| root == path)
     }
 }
 
@@ -104,7 +138,11 @@ impl EntrySort {
     }
 }
 
-pub(super) fn collect_children(dataset: &DiskDataset, root: &str) -> Vec<disk::FolderUsage> {
+pub(super) fn collect_children(
+    dataset: &DiskDataset,
+    root: &str,
+    direct_files: &[disk::FolderUsage],
+) -> Vec<disk::FolderUsage> {
     let normalized_root = normalize_path(root);
 
     if normalized_root == "/" {
@@ -112,11 +150,7 @@ pub(super) fn collect_children(dataset: &DiskDataset, root: &str) -> Vec<disk::F
             .roots
             .iter()
             .map(|root_path| {
-                let size = dataset
-                    .children_map
-                    .get(root_path)
-                    .map_or(0, |children| children.iter().map(|item| item.size).sum());
-
+                let size = dataset.dir_total_size(root_path);
                 let name = dataset
                     .root_labels
                     .get(root_path)
@@ -133,21 +167,18 @@ pub(super) fn collect_children(dataset: &DiskDataset, root: &str) -> Vec<disk::F
             .collect();
     }
 
-    if let Some(children) = dataset.children_map.get(&normalized_root) {
-        return children.clone();
+    if let Some(mut children) = dataset.direct_subdirs(&normalized_root) {
+        children.extend(direct_files.iter().cloned());
+        return children;
     }
 
     // 兜底：当用户通过面包屑跳到“未扫描的中间目录”（例如 /home、/var）时，
-    // children_map 里可能不存在该 key。这里根据扫描 roots 补齐一层“虚拟子目录”，
+    // 树里可能不存在该目录节点。这里根据扫描 roots 补齐一层“虚拟子目录”，
     // 让用户能继续下钻到已扫描的根目录，避免界面看起来空白。
-    collect_virtual_children(&dataset.children_map, &dataset.roots, &normalized_root)
+    collect_virtual_children(dataset, &normalized_root)
 }
 
-fn collect_virtual_children(
-    children_map: &HashMap<String, Vec<disk::FolderUsage>>,
-    roots: &[String],
-    root: &str,
-) -> Vec<disk::FolderUsage> {
+fn collect_virtual_children(dataset: &DiskDataset, root: &str) -> Vec<disk::FolderUsage> {
     if root == "/" {
         return Vec::new();
     }
@@ -155,7 +186,7 @@ fn collect_virtual_children(
     let prefix = format!("{root}/");
     let mut child_paths: HashSet<String> = HashSet::new();
 
-    for scan_root in roots {
+    for scan_root in &dataset.roots {
         if scan_root == root || !scan_root.starts_with(&prefix) {
             continue;
         }
@@ -171,10 +202,11 @@ fn collect_virtual_children(
     let mut out: Vec<disk::FolderUsage> = child_paths
         .into_iter()
         .map(|child_path| {
-            let size = children_map.get(&child_path).map_or_else(
-                || infer_virtual_size(children_map, roots, &child_path),
-                |children| children.iter().map(|item| item.size).sum(),
-            );
+            let size = if dataset.find_node(&child_path).is_some() {
+                dataset.dir_total_size(&child_path)
+            } else {
+                infer_virtual_size(dataset, &child_path)
+            };
 
             disk::FolderUsage {
                 name: display_name(&child_path),
@@ -190,13 +222,10 @@ fn collect_virtual_children(
     out
 }
 
-fn infer_virtual_size(
-    children_map: &HashMap<String, Vec<disk::FolderUsage>>,
-    roots: &[String],
-    path: &str,
-) -> u64 {
+fn infer_virtual_size(dataset: &DiskDataset, path: &str) -> u64 {
     let prefix = format!("{path}/");
-    let mut candidates: Vec<&String> = roots
+    let mut candidates: Vec<&String> = dataset
+        .roots
         .iter()
         .filter(|root| root.as_str() == path || root.starts_with(&prefix))
         .collect();
@@ -217,8 +246,7 @@ fn infer_virtual_size(
 
     selected
         .iter()
-        .filter_map(|root| children_map.get(*root))
-        .map(|children| children.iter().map(|item| item.size).sum::<u64>())
+        .map(|root| dataset.dir_total_size(root))
         .sum()
 }
 
@@ -238,7 +266,7 @@ pub(super) fn choose_up_target(current_path: &str, dataset: Option<&DiskDataset>
 
     let mut candidate = parent_path(&current);
     while candidate != "/" {
-        if dataset.children_map.contains_key(&candidate)
+        if dataset.find_node(&candidate).is_some()
             || dataset.roots.iter().any(|root| root == &candidate)
         {
             return candidate;
@@ -347,13 +375,31 @@ pub(super) fn open_target_path(path: &str, is_dir: bool) -> String {
 mod tests {
     use super::*;
 
-    fn entry(name: &str, path: &str, size: u64, is_dir: bool) -> disk::FolderUsage {
-        disk::FolderUsage {
-            name: name.into(),
-            path: path.into(),
-            size,
-            is_dir,
-        }
+    fn make_subtree(
+        root_path: &str,
+        root_size: u64,
+        child_name: &str,
+        child_size: u64,
+    ) -> Arc<disk::RootSubtree> {
+        Arc::new(disk::RootSubtree {
+            root_path: root_path.into(),
+            nodes: vec![
+                disk::DirNode {
+                    name: display_name(root_path).into_boxed_str(),
+                    total_size: root_size,
+                    first_child: 1,
+                    next_sibling: disk::NO_NODE,
+                    direct_children: 1,
+                },
+                disk::DirNode {
+                    name: child_name.into(),
+                    total_size: child_size,
+                    first_child: disk::NO_NODE,
+                    next_sibling: disk::NO_NODE,
+                    direct_children: 0,
+                },
+            ],
+        })
     }
 
     #[test]
@@ -372,18 +418,13 @@ mod tests {
 
     #[test]
     fn infer_virtual_size_avoids_double_counting_nested_roots() {
-        let mut children_map = HashMap::new();
-        children_map.insert(
-            "/home/u".into(),
-            vec![entry(".cache", "/home/u/.cache", 100, true)],
-        );
-        children_map.insert(
-            "/home/u/.cache".into(),
-            vec![entry("pip", "/home/u/.cache/pip", 100, true)],
-        );
-        let roots = vec!["/home/u".into(), "/home/u/.cache".into()];
+        let dataset = DiskDataset {
+            subtrees: vec![make_subtree("/home/u", 100, ".cache", 100)],
+            roots: vec!["/home/u".into(), "/home/u/.cache".into()],
+            root_labels: HashMap::new(),
+        };
 
-        let virtual_children = collect_virtual_children(&children_map, &roots, "/home");
+        let virtual_children = collect_virtual_children(&dataset, "/home");
         assert_eq!(virtual_children.len(), 1);
         assert_eq!(virtual_children[0].path, "/home/u");
         assert_eq!(virtual_children[0].size, 100);
@@ -392,7 +433,7 @@ mod tests {
     #[test]
     fn choose_up_target_jumps_root_from_scan_root() {
         let dataset = DiskDataset {
-            children_map: HashMap::new(),
+            subtrees: Vec::new(),
             roots: vec!["/home/u".into()],
             root_labels: HashMap::new(),
         };

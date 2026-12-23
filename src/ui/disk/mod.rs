@@ -192,6 +192,7 @@ struct DiskPage {
     entry_filter: Cell<EntryFilter>,
     entry_sort: Cell<EntrySort>,
     current_root: RefCell<String>,
+    cached_dir_files: RefCell<Option<(String, Vec<disk::FolderUsage>)>>,
     dataset: RefCell<Option<Rc<DiskDataset>>>,
     active_scan_id: Cell<u64>,
     scan_task_token: RefCell<Option<CancellationToken>>,
@@ -257,6 +258,7 @@ pub fn build(token: &CancellationToken, lang: Language) -> adw::NavigationPage {
         entry_filter: Cell::new(EntryFilter::All),
         entry_sort: Cell::new(EntrySort::SizeDesc),
         current_root: RefCell::new(String::from("/")),
+        cached_dir_files: RefCell::new(None),
         dataset: RefCell::new(None),
         active_scan_id: Cell::new(0),
         scan_task_token: RefCell::new(None),
@@ -327,7 +329,26 @@ impl DiskPage {
             return;
         };
 
-        let children = collect_children(&dataset, &root_path);
+        let direct_files = if root_path != "/" && dataset.find_node(&root_path).is_some() {
+            let mut cache = self.cached_dir_files.borrow_mut();
+            if let Some((cached_path, files)) = cache.as_ref() {
+                if cached_path == &root_path {
+                    files.clone()
+                } else {
+                    let loaded = disk::list_direct_files(&root_path);
+                    *cache = Some((root_path.clone(), loaded.clone()));
+                    loaded
+                }
+            } else {
+                let loaded = disk::list_direct_files(&root_path);
+                *cache = Some((root_path.clone(), loaded.clone()));
+                loaded
+            }
+        } else {
+            Vec::new()
+        };
+
+        let children = collect_children(&dataset, &root_path, &direct_files);
         let filter = self.entry_filter.get();
         let sort = self.entry_sort.get();
         update_sort_header_labels(&self.name_col_label, &self.size_col_label, sort, self.lang);
@@ -602,7 +623,9 @@ impl DiskPage {
             "/".to_string()
         };
 
+        *self.cached_dir_files.borrow_mut() = None;
         *self.dataset.borrow_mut() = Some(Rc::new(new_dataset));
+        disk::trim_heap_memory();
         *self.current_root.borrow_mut() = next_root;
 
         if is_final {
