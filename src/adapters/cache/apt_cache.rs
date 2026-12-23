@@ -2,7 +2,7 @@ use crate::adapters::util::command_exists;
 use crate::adapters::CacheAdapter;
 use crate::models::{CacheInfo, CleanupSuggestion, RiskLevel};
 use crate::subprocess::run_command;
-use crate::util::dir_size;
+use crate::util::dir_size_async;
 
 pub struct AptCacheAdapter;
 
@@ -30,7 +30,7 @@ impl CacheAdapter for AptCacheAdapter {
 
         let path = "/var/cache/apt/archives";
         if std::path::Path::new(path).exists() {
-            let size = dir_size(path);
+            let size = dir_size_async(path.to_string()).await;
             if size > 0 {
                 if let Some(mut s) = CleanupSuggestion::new(
                     "Clean APT package cache".into(),

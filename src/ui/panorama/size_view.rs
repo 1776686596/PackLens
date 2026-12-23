@@ -552,7 +552,7 @@ fn render_size_entries_incremental(
     lang: Language,
 ) {
     const MAX_RENDER_ENTRIES: usize = 1500;
-    const CHUNK_SIZE: usize = 120;
+    const CHUNK_SIZE: usize = 30;
 
     let filtered_entries: Vec<SizeEntry> = entries
         .into_iter()

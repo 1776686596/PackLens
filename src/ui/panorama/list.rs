@@ -10,6 +10,29 @@ use crate::models::Package;
 use crate::runtime;
 use crate::services::discovery;
 
+pub(super) struct IndexedPackage {
+    pub(super) pkg: Package,
+    search_key: String,
+    is_system: bool,
+}
+
+impl IndexedPackage {
+    fn from_package(pkg: Package) -> Self {
+        let is_system = pkg.install_method == "apt" && pkg.desktop_file.is_none();
+        let search_key = format!(
+            "{}\n{}\n{}",
+            pkg.name.to_lowercase(),
+            pkg.description.to_lowercase(),
+            pkg.source.to_lowercase()
+        );
+        Self {
+            pkg,
+            search_key,
+            is_system,
+        }
+    }
+}
+
 pub(super) struct PackageListView {
     pub(super) scrolled: gtk::ScrolledWindow,
     pub(super) selection: gtk::SingleSelection,
@@ -63,10 +86,6 @@ pub(super) fn system_packages_toggle_label(lang: Language, expanded: bool) -> &'
     }
 }
 
-fn is_system_package(pkg: &Package) -> bool {
-    pkg.install_method == "apt" && pkg.desktop_file.is_none()
-}
-
 fn build_package_filter(
     query_state: &Rc<RefCell<String>>,
     show_system_state: &Rc<Cell<bool>>,
@@ -77,9 +96,9 @@ fn build_package_filter(
         let Some(boxed) = obj.downcast_ref::<glib::BoxedAnyObject>() else {
             return false;
         };
-        let pkg: std::cell::Ref<Package> = boxed.borrow();
+        let item: std::cell::Ref<IndexedPackage> = boxed.borrow();
 
-        if !show_system_state.get() && is_system_package(&pkg) {
+        if !show_system_state.get() && item.is_system {
             return false;
         }
 
@@ -88,9 +107,7 @@ fn build_package_filter(
             return true;
         }
 
-        pkg.name.to_lowercase().contains(query.as_str())
-            || pkg.description.to_lowercase().contains(query.as_str())
-            || pkg.source.to_lowercase().contains(query.as_str())
+        item.search_key.contains(query.as_str())
     })
 }
 
@@ -116,7 +133,8 @@ fn build_row_factory() -> gtk::SignalListItemFactory {
         let Some(obj) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
             return;
         };
-        let pkg: std::cell::Ref<Package> = obj.borrow();
+        let indexed: std::cell::Ref<IndexedPackage> = obj.borrow();
+        let pkg = &indexed.pkg;
         row.set_title(&glib::markup_escape_text(&pkg.name));
         let subtitle = if pkg.version.is_empty() {
             pkg.source.clone()
@@ -147,14 +165,14 @@ fn start_discovery(
     glib::spawn_future_local(async move {
         let mut total = 0u32;
         let mut all_warnings = Vec::new();
-        let queue = Rc::new(RefCell::new(VecDeque::<Package>::new()));
+        let queue = Rc::new(RefCell::new(VecDeque::<IndexedPackage>::new()));
         let idle_running = Rc::new(Cell::new(false));
 
         while let Ok(event) = rx.recv().await {
             {
                 let mut q = queue.borrow_mut();
                 for pkg in event.packages {
-                    q.push_back(pkg);
+                    q.push_back(IndexedPackage::from_package(pkg));
                     total += 1;
                 }
             }
@@ -165,7 +183,7 @@ fn start_discovery(
             }
 
             if !idle_running.get() {
-                schedule_chunk_append(&list_store, &stack, &queue, &idle_running);
+                schedule_chunk_splice(&list_store, &stack, &queue, &idle_running);
             }
         }
 
@@ -184,10 +202,10 @@ fn start_discovery(
     });
 }
 
-fn schedule_chunk_append(
+fn schedule_chunk_splice(
     store: &gtk::gio::ListStore,
     stack: &gtk::Stack,
-    queue: &Rc<RefCell<VecDeque<Package>>>,
+    queue: &Rc<RefCell<VecDeque<IndexedPackage>>>,
     idle_running: &Rc<Cell<bool>>,
 ) {
     idle_running.set(true);
@@ -198,22 +216,23 @@ fn schedule_chunk_append(
     let idle_running = idle_running.clone();
 
     glib::idle_add_local(move || {
-        const CHUNK_SIZE: usize = 200;
+        const CHUNK_SIZE: usize = 300;
 
         let mut q = queue.borrow_mut();
-        let mut appended = 0usize;
+        let mut batch = Vec::with_capacity(CHUNK_SIZE.min(q.len()));
         for _ in 0..CHUNK_SIZE {
-            let Some(pkg) = q.pop_front() else {
+            let Some(item) = q.pop_front() else {
                 break;
             };
-            store.append(&glib::BoxedAnyObject::new(pkg));
-            appended += 1;
+            batch.push(glib::BoxedAnyObject::new(item));
         }
 
         let done = q.is_empty();
         drop(q);
 
-        if appended > 0 {
+        if !batch.is_empty() {
+            // Single splice emits one `items-changed` signal instead of CHUNK_SIZE signals.
+            store.splice(store.n_items(), 0, &batch);
             stack.set_visible_child_name("list");
         }
 

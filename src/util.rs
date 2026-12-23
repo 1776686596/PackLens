@@ -87,6 +87,12 @@ pub fn dir_size(path: &str) -> u64 {
         .sum()
 }
 
+pub async fn dir_size_async(path: String) -> u64 {
+    tokio::task::spawn_blocking(move || dir_size(&path))
+        .await
+        .unwrap_or(0)
+}
+
 pub fn resolve_in_path(binary: &str) -> Option<PathBuf> {
     if binary.is_empty()
         || binary.starts_with('-')

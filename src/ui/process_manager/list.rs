@@ -53,7 +53,7 @@ pub(super) fn render_process_list(page: &Rc<ProcessPage>, expected_seq: u64) {
     // 不立即清空旧列表，避免刷新时出现短暂白屏。等新列表渲染完成后再原子替换。
     let weak = Rc::downgrade(page);
     glib::idle_add_local(move || {
-        const CHUNK_SIZE: usize = 120;
+        const CHUNK_SIZE: usize = 24;
 
         let Some(page) = weak.upgrade() else {
             return glib::ControlFlow::Break;

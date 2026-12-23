@@ -1,7 +1,7 @@
 use crate::adapters::util::command_exists;
 use crate::adapters::CacheAdapter;
 use crate::models::{CacheInfo, CleanupSuggestion, RiskLevel};
-use crate::util::dir_size;
+use crate::util::dir_size_async;
 
 pub struct CargoCacheAdapter;
 
@@ -31,7 +31,7 @@ impl CacheAdapter for CargoCacheAdapter {
         if !std::path::Path::new(&registry).exists() {
             return Vec::new();
         }
-        let size = dir_size(&registry);
+        let size = dir_size_async(registry.clone()).await;
         if size == 0 {
             return Vec::new();
         }

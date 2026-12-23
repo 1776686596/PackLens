@@ -3,6 +3,8 @@ use std::collections::HashSet;
 use crate::services::disk;
 use crate::util::{format_size, percent_f64, ratio_f64};
 
+const MAX_TREEMAP_ITEMS: usize = 200;
+
 #[derive(Clone)]
 pub(super) struct TreemapTile {
     pub(super) name: String,
@@ -15,22 +17,61 @@ pub(super) struct TreemapTile {
     pub(super) h: f64,
 }
 
-pub(super) fn draw_treemap(
+#[derive(Default)]
+pub(super) struct TreemapCache {
+    width: i32,
+    height: i32,
+    data_version: u64,
+    total_size: u64,
+    pub(super) tiles: Vec<TreemapTile>,
+    priority_labels: HashSet<String>,
+}
+
+impl TreemapCache {
+    pub(super) fn draw(
+        &mut self,
+        cr: &gtk::cairo::Context,
+        width: i32,
+        height: i32,
+        data_version: u64,
+        items: &[disk::FolderUsage],
+        hovered: Option<&str>,
+    ) {
+        if self.width != width || self.height != height || self.data_version != data_version {
+            self.width = width;
+            self.height = height;
+            self.data_version = data_version;
+            self.total_size = items.iter().map(|item| item.size).sum();
+            self.tiles = build_treemap_tiles(items, f64::from(width), f64::from(height));
+            self.priority_labels = priority_label_paths(&self.tiles, 10);
+        }
+
+        draw_cached_tiles(
+            cr,
+            f64::from(width),
+            f64::from(height),
+            &self.tiles,
+            self.total_size,
+            &self.priority_labels,
+            hovered,
+        );
+    }
+}
+
+fn draw_cached_tiles(
     cr: &gtk::cairo::Context,
     width: f64,
     height: f64,
-    items: &[disk::FolderUsage],
+    tiles: &[TreemapTile],
+    total_size: u64,
+    label_priority: &HashSet<String>,
     hovered: Option<&str>,
-) -> Vec<TreemapTile> {
-    let total_size: u64 = items.iter().map(|item| item.size).sum();
-    let tiles = build_treemap_tiles(items, width, height);
-    let label_priority = priority_label_paths(&tiles, 10);
-
+) {
     cr.set_source_rgba(0.0, 0.0, 0.0, 0.05);
     cr.rectangle(0.0, 0.0, width, height);
     let _ = cr.fill();
 
-    for tile in &tiles {
+    for tile in tiles {
         let is_hovered = hovered == Some(tile.path.as_str());
         let (mut r, mut g, mut b) = tile_color(tile, total_size);
         if is_hovered {
@@ -61,8 +102,6 @@ pub(super) fn draw_treemap(
         let force_compact_label = label_priority.contains(&tile.path);
         draw_tile_label(cr, tile, total_size, force_compact_label);
     }
-
-    tiles
 }
 
 pub(super) fn point_in_tile(tile: &TreemapTile, x: f64, y: f64) -> bool {
@@ -72,6 +111,7 @@ pub(super) fn point_in_tile(tile: &TreemapTile, x: f64, y: f64) -> bool {
 fn build_treemap_tiles(items: &[disk::FolderUsage], width: f64, height: f64) -> Vec<TreemapTile> {
     let mut sorted: Vec<disk::FolderUsage> = items.to_vec();
     sorted.sort_by(|a, b| b.size.cmp(&a.size));
+    sorted.truncate(MAX_TREEMAP_ITEMS);
 
     let mut tiles = Vec::new();
     layout_treemap(

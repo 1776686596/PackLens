@@ -503,11 +503,23 @@ fn wire_actions(
 ) {
     {
         let weak = Rc::downgrade(page);
+        let search_seq = Rc::new(Cell::new(0_u64));
         page.search_entry.connect_search_changed(move |entry| {
-            if let Some(p) = weak.upgrade() {
-                *p.query.borrow_mut() = entry.text().to_string().to_lowercase();
-                p.rebuild_list();
-            }
+            let text = entry.text().to_string().to_lowercase();
+            let seq = search_seq.get().saturating_add(1);
+            search_seq.set(seq);
+
+            let weak = weak.clone();
+            let search_seq = search_seq.clone();
+            glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                if search_seq.get() != seq {
+                    return;
+                }
+                if let Some(p) = weak.upgrade() {
+                    *p.query.borrow_mut() = text;
+                    p.rebuild_list();
+                }
+            });
         });
     }
     {
@@ -594,7 +606,7 @@ fn start_periodic_timers(page: &Rc<ProcessPage>, token: &CancellationToken) {
     {
         let token = token.clone();
         let weak = Rc::downgrade(page);
-        glib::timeout_add_local(Duration::from_secs(4), move || {
+        glib::timeout_add_local(Duration::from_secs(6), move || {
             if token.is_cancelled() {
                 return glib::ControlFlow::Break;
             }

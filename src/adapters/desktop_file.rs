@@ -1,15 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use freedesktop_desktop_entry::DesktopEntry;
+use tokio::process::Command;
+use tokio::time::timeout;
 use walkdir::WalkDir;
 
-use crate::adapters::util::{command_exists, elapsed_ms, file_size_if_regular, resolve_path};
+use crate::adapters::util::{command_exists, elapsed_ms, file_size_if_regular};
 use crate::adapters::PackageAdapter;
 use crate::models::{detect_install_method, make_canonical_id, AdapterResult, Package};
-use crate::subprocess::run_command;
-use crate::util::{extract_env_assignment, extract_exec_path, parse_dpkg_owner};
+use crate::util::{extract_env_assignment, extract_exec_path, resolve_in_path};
 
 pub struct DesktopFileAdapter;
 
@@ -24,36 +25,25 @@ impl PackageAdapter for DesktopFileAdapter {
 
     async fn list_packages(&self) -> AdapterResult<Package> {
         let started = Instant::now();
-        let mut items = Vec::new();
-        let mut warnings = Vec::new();
-        let mut resolve_cache: HashMap<String, Option<String>> = HashMap::new();
-        let mut dpkg_owner_cache: HashMap<String, Option<String>> = HashMap::new();
+        let (parsed, warnings) = tokio::task::spawn_blocking(scan_desktop_entries_blocking)
+            .await
+            .unwrap_or_else(|e| (Vec::new(), vec![format!("desktop-file worker failed: {e}")]));
 
-        for dir in desktop_dirs() {
-            if !dir.exists() {
-                continue;
-            }
+        let apt_paths: Vec<String> = parsed
+            .iter()
+            .filter(|entry| entry.install_method == "apt")
+            .filter_map(|entry| entry.resolved_exec_path.as_deref())
+            .filter(|path| path.starts_with('/'))
+            .map(ToString::to_string)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
 
-            for entry in WalkDir::new(&dir).follow_links(false).into_iter().flatten() {
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                let path = entry.path();
-                let is_desktop = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("desktop"));
-                if !is_desktop {
-                    continue;
-                }
-
-                match parse_desktop_package(path, &mut resolve_cache, &mut dpkg_owner_cache).await {
-                    Ok(Some(pkg)) => items.push(pkg),
-                    Ok(None) => {}
-                    Err(warning) => warnings.push(warning),
-                }
-            }
-        }
+        let dpkg_owners = resolve_dpkg_owners_batch(&apt_paths).await;
+        let items = parsed
+            .into_iter()
+            .map(|entry| build_package_from_parsed(entry, &dpkg_owners))
+            .collect();
 
         AdapterResult {
             items,
@@ -63,11 +53,57 @@ impl PackageAdapter for DesktopFileAdapter {
     }
 }
 
-async fn parse_desktop_package(
+struct ParsedDesktop {
+    name: String,
+    description: String,
+    source: &'static str,
+    install_method: &'static str,
+    key: String,
+    exec_raw: String,
+    resolved_exec_path: Option<String>,
+    size: Option<u64>,
+    icon_name: Option<String>,
+    desktop_file_path: String,
+}
+
+fn scan_desktop_entries_blocking() -> (Vec<ParsedDesktop>, Vec<String>) {
+    let mut parsed = Vec::new();
+    let mut warnings = Vec::new();
+    let mut resolve_cache: HashMap<String, Option<String>> = HashMap::new();
+
+    for dir in desktop_dirs() {
+        if !dir.exists() {
+            continue;
+        }
+
+        for entry in WalkDir::new(&dir).follow_links(false).into_iter().flatten() {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let is_desktop = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("desktop"));
+            if !is_desktop {
+                continue;
+            }
+
+            match parse_desktop_entry(path, &mut resolve_cache) {
+                Ok(Some(item)) => parsed.push(item),
+                Ok(None) => {}
+                Err(warning) => warnings.push(warning),
+            }
+        }
+    }
+
+    (parsed, warnings)
+}
+
+fn parse_desktop_entry(
     path: &Path,
     resolve_cache: &mut HashMap<String, Option<String>>,
-    dpkg_owner_cache: &mut HashMap<String, Option<String>>,
-) -> Result<Option<Package>, String> {
+) -> Result<Option<ParsedDesktop>, String> {
     let de = DesktopEntry::from_path(path, None::<&[&str]>)
         .map_err(|e| format!("desktop-file: failed to parse {}: {e}", path.display()))?;
 
@@ -77,7 +113,7 @@ async fn parse_desktop_package(
 
     let exec_raw = de.exec().unwrap_or_default();
     let exec_path = extract_exec_path(exec_raw);
-    let resolved_exec_path = resolve_exec_path(exec_path.clone(), resolve_cache).await;
+    let resolved_exec_path = resolve_exec_path_sync(exec_path.clone(), resolve_cache);
     let install_method = detect_install_method_for_desktop(exec_raw, resolved_exec_path.as_deref());
     let source = source_from_install_method(install_method);
 
@@ -99,13 +135,6 @@ async fn parse_desktop_package(
             key = wine_target_key;
         }
     }
-    if install_method == "apt" {
-        if let Some(owner) =
-            resolve_dpkg_owner(resolved_exec_path.as_deref(), dpkg_owner_cache).await
-        {
-            key = owner;
-        }
-    }
 
     let name = de
         .name::<&str>(&[])
@@ -119,28 +148,63 @@ async fn parse_desktop_package(
         .unwrap_or_default();
 
     let desktop_file_path = path.to_string_lossy().into_owned();
+    let size = resolved_exec_path.as_deref().and_then(file_size_if_regular);
 
-    Ok(Some(Package {
-        canonical_id: make_canonical_id(source, &key),
+    Ok(Some(ParsedDesktop {
         name,
-        version: String::new(),
-        source: source.to_string(),
-        install_method: install_method.to_string(),
-        install_path: resolved_exec_path
-            .clone()
-            .or_else(|| Some(desktop_file_path.clone())),
-        uninstall_command: uninstall_hint(
-            install_method,
-            &key,
-            resolved_exec_path.as_deref(),
-            exec_raw,
-            Some(&desktop_file_path),
-        ),
-        size: resolved_exec_path.as_deref().and_then(file_size_if_regular),
         description,
+        source,
+        install_method,
+        key,
+        exec_raw: exec_raw.to_string(),
+        resolved_exec_path,
+        size,
         icon_name: de.icon().map(ToString::to_string),
-        desktop_file: Some(desktop_file_path),
+        desktop_file_path,
     }))
+}
+
+fn build_package_from_parsed(
+    entry: ParsedDesktop,
+    dpkg_owners: &HashMap<String, String>,
+) -> Package {
+    let key = if entry.install_method == "apt" {
+        entry
+            .resolved_exec_path
+            .as_deref()
+            .and_then(|path| dpkg_owners.get(path))
+            .cloned()
+            .unwrap_or(entry.key)
+    } else {
+        entry.key
+    };
+
+    let install_path = entry
+        .resolved_exec_path
+        .clone()
+        .or_else(|| Some(entry.desktop_file_path.clone()));
+
+    let uninstall_command = uninstall_hint(
+        entry.install_method,
+        &key,
+        entry.resolved_exec_path.as_deref(),
+        &entry.exec_raw,
+        Some(&entry.desktop_file_path),
+    );
+
+    Package {
+        canonical_id: make_canonical_id(entry.source, &key),
+        name: entry.name,
+        version: String::new(),
+        source: entry.source.to_string(),
+        install_method: entry.install_method.to_string(),
+        install_path,
+        uninstall_command,
+        size: entry.size,
+        description: entry.description,
+        icon_name: entry.icon_name,
+        desktop_file: Some(entry.desktop_file_path),
+    }
 }
 
 fn desktop_dirs() -> Vec<PathBuf> {
@@ -441,29 +505,50 @@ fn build_wine_uninstall_command(exec_raw: &str) -> String {
     }
 }
 
-async fn resolve_dpkg_owner(
-    exec_path: Option<&str>,
-    cache: &mut HashMap<String, Option<String>>,
-) -> Option<String> {
-    let path = exec_path?;
-    if !path.starts_with('/') || !command_exists("dpkg-query") {
-        return None;
+async fn resolve_dpkg_owners_batch(paths: &[String]) -> HashMap<String, String> {
+    if paths.is_empty() || !command_exists("dpkg-query") {
+        return HashMap::new();
     }
 
-    if let Some(cached) = cache.get(path) {
-        return cached.clone();
-    }
+    // Batch all paths into a single dpkg-query invocation so dpkg only parses
+    // /var/lib/dpkg/info/*.list once instead of once per .desktop file.
+    let mut cmd = Command::new("dpkg-query");
+    cmd.arg("-S")
+        .args(paths)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .kill_on_drop(true);
 
-    let owner = run_command("dpkg-query", &["-S", path], 8)
-        .await
-        .ok()
-        .and_then(|output| parse_dpkg_owner(&output.stdout));
+    let Ok(Ok(output)) = timeout(Duration::from_secs(15), cmd.output()).await else {
+        return HashMap::new();
+    };
 
-    cache.insert(path.to_string(), owner.clone());
-    owner
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_dpkg_owner_batch(&stdout)
 }
 
-async fn resolve_exec_path(
+fn parse_dpkg_owner_batch(stdout: &str) -> HashMap<String, String> {
+    let mut owners = HashMap::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("dpkg-query:") {
+            continue;
+        }
+        let Some((owner_list, path)) = trimmed.split_once(": ") else {
+            continue;
+        };
+        let Some(owner) = owner_list.split(',').next().map(str::trim) else {
+            continue;
+        };
+        let path = path.trim();
+        if !owner.is_empty() && path.starts_with('/') {
+            owners.insert(path.to_string(), owner.to_string());
+        }
+    }
+    owners
+}
+
+fn resolve_exec_path_sync(
     exec_path: Option<String>,
     cache: &mut HashMap<String, Option<String>>,
 ) -> Option<String> {
@@ -476,7 +561,7 @@ async fn resolve_exec_path(
         return cached.clone();
     }
 
-    let resolved = resolve_path(&path).await;
+    let resolved = resolve_in_path(&path).map(|p| p.to_string_lossy().into_owned());
     cache.insert(path, resolved.clone());
     resolved
 }
@@ -484,6 +569,7 @@ async fn resolve_exec_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::parse_dpkg_owner;
 
     #[test]
     fn detect_flatpak_install_method_from_exec_raw() {
@@ -543,9 +629,24 @@ mod tests {
             Some("libc6:amd64".to_string())
         );
         assert_eq!(
-            parse_dpkg_owner("python3, python3-minimal: /usr/bin/python3\n"),
+            crate::util::parse_dpkg_owner("python3, python3-minimal: /usr/bin/python3\n"),
             Some("python3".to_string())
         );
+    }
+
+    #[test]
+    fn parse_dpkg_owner_batch_maps_multiple_paths() {
+        let out = "bash: /usr/bin/bash\npython3, python3-minimal: /usr/bin/python3\ndpkg-query: no path found matching pattern /nope\n";
+        let owners = parse_dpkg_owner_batch(out);
+        assert_eq!(
+            owners.get("/usr/bin/bash").map(String::as_str),
+            Some("bash")
+        );
+        assert_eq!(
+            owners.get("/usr/bin/python3").map(String::as_str),
+            Some("python3")
+        );
+        assert_eq!(owners.len(), 2);
     }
 
     #[test]

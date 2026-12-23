@@ -7,10 +7,10 @@ use crate::adapters::cache::pip_cache::PipCacheAdapter;
 use crate::adapters::BoxedCacheAdapter;
 use crate::models::CacheInfo;
 use crate::util::{display_name, elapsed_ms, normalize_path};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -80,11 +80,20 @@ pub async fn scan_all(
     roots.sort();
     roots.dedup();
 
-    let fast_roots: Vec<String> = roots
+    let raw_fast_roots: Vec<String> = roots
         .iter()
         .filter(|root| root.as_str() != "/")
         .cloned()
         .collect();
+    // Skip redundant sub-roots already covered by a shorter ancestor root (e.g. ~/.cache/pip under ~),
+    // and scan smaller non-HOME roots first so progressive results appear faster.
+    let mut fast_roots = prune_nested_roots(&raw_fast_roots);
+    fast_roots.sort_by(|a, b| {
+        b.matches('/')
+            .count()
+            .cmp(&a.matches('/').count())
+            .then_with(|| a.cmp(b))
+    });
 
     let include_root_fs = mode == ScanMode::Full && roots.iter().any(|root| root == "/");
     let total_roots =
@@ -100,23 +109,35 @@ pub async fn scan_all(
         folder_usage: HashMap::new(),
     };
 
-    for root in &fast_roots {
+    for (idx, root) in fast_roots.iter().enumerate() {
         if !analyze_root_into(root, &tx, &token, &mut state).await {
+            return;
+        }
+        let is_last_fast = idx + 1 == fast_roots.len();
+        sort_and_dedup_children(&mut state.folder_usage);
+        let event = DiskSnapshot {
+            scan_id,
+            is_final: is_last_fast && !include_root_fs,
+            caches: all_caches.clone(),
+            roots: roots.clone(),
+            folder_usage: state.folder_usage.clone(),
+        };
+        if tx.send(DiskEvent::Snapshot(event)).await.is_err() {
             return;
         }
     }
 
-    sort_and_dedup_children(&mut state.folder_usage);
-
-    let event = DiskSnapshot {
-        scan_id,
-        is_final: !include_root_fs,
-        caches: all_caches.clone(),
-        roots: roots.clone(),
-        folder_usage: state.folder_usage.clone(),
-    };
-    if tx.send(DiskEvent::Snapshot(event)).await.is_err() {
-        return;
+    if fast_roots.is_empty() && !include_root_fs {
+        let event = DiskSnapshot {
+            scan_id,
+            is_final: true,
+            caches: all_caches.clone(),
+            roots: roots.clone(),
+            folder_usage: HashMap::new(),
+        };
+        if tx.send(DiskEvent::Snapshot(event)).await.is_err() {
+            return;
+        }
     }
 
     if include_root_fs {
@@ -322,49 +343,51 @@ pub fn analyze_tree_entries(
     }
 
     let root = normalize_path(root);
-    let root_path = Path::new(&root);
-    if !root_path.exists() || !root_path.is_dir() {
+    let root_path = PathBuf::from(&root);
+    if !root_path.is_dir() {
         return HashMap::new();
     }
 
-    let mut dir_sizes: HashMap<String, u64> = HashMap::new();
-    let mut files_by_parent: HashMap<String, Vec<FolderUsage>> = HashMap::new();
-
-    dir_sizes.insert(root.clone(), 0);
+    let mut direct_dir_sizes: HashMap<PathBuf, u64> = HashMap::new();
+    let mut files_by_parent: HashMap<PathBuf, Vec<FolderUsage>> = HashMap::new();
+    direct_dir_sizes.insert(root_path.clone(), 0);
 
     let mut scanned_files = 0_u64;
     let mut last_emit = Instant::now();
 
-    for entry in walkdir::WalkDir::new(root_path)
+    let walker = walkdir::WalkDir::new(&root_path)
         .follow_links(false)
         .into_iter()
-        .filter_map(Result::ok)
-    {
+        .filter_entry(|entry| !should_skip_path(&root, entry.path()));
+
+    for entry in walker.filter_map(Result::ok) {
         if token.is_cancelled() {
             break;
         }
 
-        let path = entry.path();
-        if should_skip_path(&root, path) {
+        let file_type = entry.file_type();
+        if file_type.is_dir() {
+            direct_dir_sizes.entry(entry.into_path()).or_insert(0);
+            continue;
+        }
+        if !file_type.is_file() {
             continue;
         }
 
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
-        if !metadata.is_file() {
-            continue;
-        }
 
         let size = file_disk_usage_bytes(&metadata);
         scanned_files = scanned_files.saturating_add(1);
-        let file_path = normalize_path(path.to_string_lossy().as_ref());
+
+        let path = entry.into_path();
         let parent = path
             .parent()
-            .and_then(|v| v.to_str())
-            .map_or_else(|| root.clone(), normalize_path);
+            .map_or_else(|| root_path.clone(), Path::to_path_buf);
+        let file_path = normalize_path(path.to_string_lossy().as_ref());
         files_by_parent
-            .entry(parent)
+            .entry(parent.clone())
             .or_default()
             .push(FolderUsage {
                 name: display_name(&file_path),
@@ -373,19 +396,8 @@ pub fn analyze_tree_entries(
                 is_dir: false,
             });
 
-        let mut parent = path.parent();
-        while let Some(dir) = parent {
-            if !dir.starts_with(root_path) {
-                break;
-            }
-            let dir_key = normalize_path(dir.to_string_lossy().as_ref());
-            let current = dir_sizes.entry(dir_key).or_insert(0);
-            *current = current.saturating_add(size);
-            if dir == root_path {
-                break;
-            }
-            parent = dir.parent();
-        }
+        let current = direct_dir_sizes.entry(parent).or_insert(0);
+        *current = current.saturating_add(size);
 
         if last_emit.elapsed() >= Duration::from_millis(450) {
             on_progress(AnalyzeProgress { scanned_files });
@@ -395,42 +407,112 @@ pub fn analyze_tree_entries(
 
     on_progress(AnalyzeProgress { scanned_files });
 
-    let mut children_by_parent: HashMap<String, Vec<FolderUsage>> = HashMap::new();
+    let total_dir_sizes = rollup_directory_sizes(&root_path, direct_dir_sizes);
+    assemble_children_map(&root, &root_path, total_dir_sizes, files_by_parent)
+}
 
-    for (dir_path, size) in &dir_sizes {
-        if dir_path == &root {
+fn rollup_directory_sizes(
+    root_path: &Path,
+    mut sizes: HashMap<PathBuf, u64>,
+) -> HashMap<PathBuf, u64> {
+    // Ensure intermediate ancestors exist so bottom-up aggregation reaches root_path.
+    let existing: Vec<PathBuf> = sizes.keys().cloned().collect();
+    for dir in existing {
+        let mut cursor = dir.parent();
+        while let Some(parent) = cursor {
+            if !parent.starts_with(root_path) || sizes.contains_key(parent) {
+                break;
+            }
+            sizes.insert(parent.to_path_buf(), 0);
+            if parent == root_path {
+                break;
+            }
+            cursor = parent.parent();
+        }
+    }
+
+    let mut dirs_by_depth: Vec<(usize, PathBuf)> = sizes
+        .keys()
+        .filter(|dir| dir.as_path() != root_path)
+        .map(|dir| (dir.components().count(), dir.clone()))
+        .collect();
+    dirs_by_depth.sort_by(|a, b| b.0.cmp(&a.0));
+
+    for (_, dir) in dirs_by_depth {
+        let size = sizes.get(&dir).copied().unwrap_or(0);
+        if size == 0 {
             continue;
         }
+        if let Some(parent) = dir.parent() {
+            if parent.starts_with(root_path) {
+                let entry = sizes.entry(parent.to_path_buf()).or_insert(0);
+                *entry = entry.saturating_add(size);
+            }
+        }
+    }
 
-        let Some(parent) = Path::new(dir_path)
+    sizes
+}
+
+fn assemble_children_map(
+    root: &str,
+    root_path: &Path,
+    dir_sizes: HashMap<PathBuf, u64>,
+    files_by_parent: HashMap<PathBuf, Vec<FolderUsage>>,
+) -> HashMap<String, Vec<FolderUsage>> {
+    let mut children_by_parent: HashMap<String, Vec<FolderUsage>> = HashMap::new();
+
+    for (dir_path, size) in dir_sizes {
+        if dir_path == root_path || size == 0 {
+            continue;
+        }
+        let Some(parent) = dir_path
             .parent()
             .and_then(|v| v.to_str())
             .map(normalize_path)
         else {
             continue;
         };
-
+        let dir_str = normalize_path(dir_path.to_string_lossy().as_ref());
         children_by_parent
             .entry(parent)
             .or_default()
             .push(FolderUsage {
-                name: display_name(dir_path),
-                path: dir_path.clone(),
-                size: *size,
+                name: display_name(&dir_str),
+                path: dir_str,
+                size,
                 is_dir: true,
             });
     }
 
-    for (parent, mut files) in files_by_parent {
+    for (parent_path, mut files) in files_by_parent {
+        let parent_str = normalize_path(parent_path.to_string_lossy().as_ref());
         children_by_parent
-            .entry(parent)
+            .entry(parent_str)
             .or_default()
             .append(&mut files);
     }
 
-    children_by_parent.entry(root).or_default();
-
+    children_by_parent.entry(root.to_string()).or_default();
     children_by_parent
+}
+
+fn prune_nested_roots(roots: &[String]) -> Vec<String> {
+    let mut sorted: Vec<String> = roots.iter().map(|r| normalize_path(r)).collect();
+    sorted.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    sorted.dedup();
+
+    let mut kept: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for root in sorted {
+        let covered = kept
+            .iter()
+            .any(|parent| root == *parent || root.starts_with(&format!("{parent}/")));
+        if !covered && seen.insert(root.clone()) {
+            kept.push(root);
+        }
+    }
+    kept
 }
 
 fn average_ms_per_root(completed_ms_total: u64, completed_count: u32) -> Option<u64> {
@@ -500,5 +582,36 @@ fn sort_and_dedup_children(folder_usage: &mut HashMap<String, Vec<FolderUsage>>)
                 .then_with(|| a.path.cmp(&b.path))
         });
         children.dedup_by(|a, b| a.path == b.path && a.is_dir == b.is_dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_nested_roots_drops_children_already_under_parent() {
+        let roots = vec![
+            "/home/u/.cache/pip".into(),
+            "/home/u".into(),
+            "/var/cache/apt/archives".into(),
+            "/home/u/.cargo/registry".into(),
+        ];
+        let pruned = prune_nested_roots(&roots);
+        assert_eq!(pruned, vec!["/home/u", "/var/cache/apt/archives"]);
+    }
+
+    #[test]
+    fn rollup_directory_sizes_aggregates_bottom_up() {
+        let root = Path::new("/home/u");
+        let mut direct = HashMap::new();
+        direct.insert(PathBuf::from("/home/u"), 10);
+        direct.insert(PathBuf::from("/home/u/a/b"), 100);
+        direct.insert(PathBuf::from("/home/u/a/c"), 50);
+
+        let rolled = rollup_directory_sizes(root, direct);
+        assert_eq!(rolled.get(Path::new("/home/u/a/b")), Some(&100));
+        assert_eq!(rolled.get(Path::new("/home/u/a")), Some(&150));
+        assert_eq!(rolled.get(Path::new("/home/u")), Some(&160));
     }
 }

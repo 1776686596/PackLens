@@ -5,6 +5,7 @@ mod treemap;
 use adw::prelude::*;
 use gtk::glib;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Once;
@@ -21,7 +22,7 @@ use tree::{
     breadcrumb_segments, choose_up_target, collect_children, compact_path_for_label,
     filter_children, sort_children, DiskDataset, EntryFilter, EntrySort,
 };
-use treemap::{draw_treemap, point_in_tile, TreemapTile};
+use treemap::{point_in_tile, TreemapCache};
 
 static SCAN_SEQ: AtomicU64 = AtomicU64::new(1);
 static DISK_STYLE_ONCE: Once = Once::new();
@@ -151,7 +152,9 @@ struct DiskPage {
     size_col_label: gtk::Label,
     details_list: gtk::ListBox,
     details_footer: gtk::Label,
-    rects: RefCell<Vec<TreemapTile>>,
+    treemap_cache: RefCell<TreemapCache>,
+    treemap_version: Cell<u64>,
+    details_render_seq: Cell<u64>,
     visible_children: RefCell<Vec<disk::FolderUsage>>,
     hover_path: RefCell<Option<String>>,
     entry_filter: Cell<EntryFilter>,
@@ -182,7 +185,7 @@ pub fn build(token: &CancellationToken, lang: Language) -> adw::NavigationPage {
     main_paned.set_shrink_end_child(true);
     main_paned.set_start_child(Some(&left.container));
     main_paned.set_end_child(Some(&right.scrolled));
-    install_paned_ratio_guard(&main_paned);
+    install_paned_ratio_guard(&main_paned, &left.treemap_area);
 
     stack.add_named(&main_paned, Some("content"));
     root.append(&stack);
@@ -212,7 +215,9 @@ pub fn build(token: &CancellationToken, lang: Language) -> adw::NavigationPage {
         size_col_label: right.size_col_label,
         details_list: right.details_list,
         details_footer: right.details_footer,
-        rects: RefCell::new(Vec::new()),
+        treemap_cache: RefCell::new(TreemapCache::default()),
+        treemap_version: Cell::new(0),
+        details_render_seq: Cell::new(0),
         visible_children: RefCell::new(Vec::new()),
         hover_path: RefCell::new(None),
         entry_filter: Cell::new(EntryFilter::All),
@@ -308,6 +313,8 @@ impl DiskPage {
         self.visible_children
             .borrow_mut()
             .clone_from(&filtered_children);
+        self.treemap_version
+            .set(self.treemap_version.get().saturating_add(1));
         self.treemap_area.queue_draw();
 
         self.render_details_rows(&dataset, &filtered_children, children.len(), shown_size);
@@ -384,6 +391,9 @@ impl DiskPage {
         total_count: usize,
         shown_size: u64,
     ) {
+        const MAX_DETAIL_ROWS: usize = 500;
+        const CHUNK_SIZE: usize = 30;
+
         let lang = self.lang;
         if filtered_children.is_empty() {
             let row = adw::ActionRow::builder()
@@ -410,10 +420,53 @@ impl DiskPage {
             return;
         }
 
-        for (idx, item) in filtered_children.iter().enumerate() {
-            let row = build_detail_row(self, dataset, idx, item, shown_size);
-            self.details_list.append(&row);
-        }
+        let seq = self.details_render_seq.get().saturating_add(1);
+        self.details_render_seq.set(seq);
+
+        let omitted = filtered_children.len().saturating_sub(MAX_DETAIL_ROWS);
+        let queue = Rc::new(RefCell::new(
+            filtered_children
+                .iter()
+                .take(MAX_DETAIL_ROWS)
+                .enumerate()
+                .map(|(idx, item)| (idx, item.clone()))
+                .collect::<VecDeque<_>>(),
+        ));
+        let dataset = dataset.clone();
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local(move || {
+            let Some(page) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if page.details_render_seq.get() != seq {
+                return glib::ControlFlow::Break;
+            }
+
+            let mut q = queue.borrow_mut();
+            for _ in 0..CHUNK_SIZE {
+                let Some((idx, item)) = q.pop_front() else {
+                    drop(q);
+                    if omitted > 0 {
+                        let note = adw::ActionRow::builder()
+                            .title(match page.lang {
+                                Language::ZhCn => {
+                                    format!("为保证界面流畅，已省略后 {omitted} 项")
+                                }
+                                Language::En => {
+                                    format!("Omitted {omitted} entries for UI responsiveness")
+                                }
+                            })
+                            .build();
+                        note.add_css_class("dim-label");
+                        page.details_list.append(&note);
+                    }
+                    return glib::ControlFlow::Break;
+                };
+                let row = build_detail_row(&page, &dataset, idx, &item, shown_size);
+                page.details_list.append(&row);
+            }
+            glib::ControlFlow::Continue
+        });
 
         let dir_count = filtered_children.iter().filter(|item| item.is_dir).count();
         let file_count = filtered_children.len().saturating_sub(dir_count);
@@ -672,16 +725,17 @@ fn wire_treemap_interactions(page: &Rc<DiskPage>) {
                 let Some(page) = weak.upgrade() else {
                     return;
                 };
-                let items = page.visible_children.borrow().clone();
-                let hovered = page.hover_path.borrow().clone();
-                let tiles = draw_treemap(
+                let items = page.visible_children.borrow();
+                let hovered = page.hover_path.borrow();
+                let version = page.treemap_version.get();
+                page.treemap_cache.borrow_mut().draw(
                     cr,
-                    f64::from(width),
-                    f64::from(height),
+                    width,
+                    height,
+                    version,
                     &items,
                     hovered.as_deref(),
                 );
-                page.rects.borrow_mut().clone_from(&tiles);
             });
     }
 
@@ -719,8 +773,9 @@ fn wire_treemap_interactions(page: &Rc<DiskPage>) {
                 return;
             };
             let next_path = page
-                .rects
+                .treemap_cache
                 .borrow()
+                .tiles
                 .iter()
                 .find(|tile| tile.is_dir && point_in_tile(tile, x, y))
                 .map(|tile| tile.path.clone());
@@ -747,8 +802,9 @@ fn wire_treemap_interactions(page: &Rc<DiskPage>) {
 
 fn handle_treemap_motion(page: &DiskPage, x: f64, y: f64) {
     let hit = page
-        .rects
+        .treemap_cache
         .borrow()
+        .tiles
         .iter()
         .find(|tile| point_in_tile(tile, x, y))
         .cloned();
@@ -785,8 +841,9 @@ fn handle_treemap_motion(page: &DiskPage, x: f64, y: f64) {
 
 fn handle_treemap_right_click(page: &DiskPage, x: f64, y: f64) {
     let hit = page
-        .rects
+        .treemap_cache
         .borrow()
+        .tiles
         .iter()
         .find(|tile| point_in_tile(tile, x, y))
         .cloned();
@@ -1208,7 +1265,7 @@ fn build_right_pane(lang: Language) -> RightPaneWidgets {
     }
 }
 
-fn install_paned_ratio_guard(main_paned: &gtk::Paned) {
+fn install_paned_ratio_guard(main_paned: &gtk::Paned, treemap_area: &gtk::DrawingArea) {
     let initial_split_applied = Rc::new(Cell::new(false));
     let clamp_guard = Rc::new(Cell::new(false));
     let enforce_min_middle_ratio: Rc<dyn Fn(&gtk::Paned)> = Rc::new({
@@ -1256,28 +1313,34 @@ fn install_paned_ratio_guard(main_paned: &gtk::Paned) {
         }
     });
 
-    let last_disk_width = Rc::new(Cell::new(0));
-    main_paned.add_tick_callback(move |paned, _| {
-        let disk_width = paned.width();
-        if disk_width <= 0 {
-            return glib::ControlFlow::Continue;
-        }
+    // Only keep a one-shot tick callback for the initial layout width, then Break
+    // so the GTK frame clock can go idle (no 60fps spin-loop).
+    {
+        let initial_split_applied = initial_split_applied.clone();
+        let enforce_min_middle_ratio = enforce_min_middle_ratio.clone();
+        main_paned.add_tick_callback(move |paned, _| {
+            let disk_width = paned.width();
+            if disk_width <= 0 {
+                return glib::ControlFlow::Continue;
+            }
 
-        if !initial_split_applied.get() {
             let default_pos = disk_width.saturating_mul(7) / 10;
             paned.set_position(default_pos);
             initial_split_applied.set(true);
             enforce_min_middle_ratio(paned);
-            last_disk_width.set(disk_width);
-            return glib::ControlFlow::Continue;
-        }
+            glib::ControlFlow::Break
+        });
+    }
 
-        if last_disk_width.get() != disk_width {
-            enforce_min_middle_ratio(paned);
-            last_disk_width.set(disk_width);
+    // Re-enforce ratio only when the canvas actually resizes.
+    let paned_weak = main_paned.downgrade();
+    treemap_area.connect_resize(move |_, _, _| {
+        if !initial_split_applied.get() {
+            return;
         }
-
-        glib::ControlFlow::Continue
+        if let Some(paned) = paned_weak.upgrade() {
+            enforce_min_middle_ratio(&paned);
+        }
     });
 }
 

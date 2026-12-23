@@ -4,11 +4,15 @@ mod size_view;
 
 use adw::prelude::*;
 use gtk::glib;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Once;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use crate::i18n::{pick, Language};
-use crate::models::Package;
+
+use list::IndexedPackage;
 
 static PANORAMA_STYLE_ONCE: Once = Once::new();
 
@@ -117,20 +121,34 @@ pub fn build(token: &CancellationToken, lang: Language) -> adw::NavigationPage {
             .selection
             .connect_selection_changed(move |sel, _, _| {
                 if let Some(obj) = sel.selected_item().and_downcast::<glib::BoxedAnyObject>() {
-                    let pkg: std::cell::Ref<Package> = obj.borrow();
-                    detail_panel.show_package(&pkg);
+                    let indexed: std::cell::Ref<IndexedPackage> = obj.borrow();
+                    detail_panel.show_package(&indexed.pkg);
                 } else {
                     detail_panel.clear_selection();
                 }
             });
     }
 
+    let search_seq = Rc::new(Cell::new(0_u64));
     search_entry.connect_search_changed({
         let query_state = list_view.query_state.clone();
         let filter = list_view.filter.clone();
+        let search_seq = search_seq.clone();
         move |entry| {
-            *query_state.borrow_mut() = entry.text().to_string().to_lowercase();
-            filter.changed(gtk::FilterChange::Different);
+            let text = entry.text().to_string().to_lowercase();
+            let seq = search_seq.get().saturating_add(1);
+            search_seq.set(seq);
+
+            let query_state = query_state.clone();
+            let filter = filter.clone();
+            let search_seq = search_seq.clone();
+            glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                if search_seq.get() != seq {
+                    return;
+                }
+                *query_state.borrow_mut() = text;
+                filter.changed(gtk::FilterChange::Different);
+            });
         }
     });
 

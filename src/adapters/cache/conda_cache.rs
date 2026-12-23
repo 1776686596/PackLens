@@ -1,7 +1,7 @@
 use crate::adapters::util::command_exists;
 use crate::adapters::CacheAdapter;
 use crate::models::{CacheInfo, CleanupSuggestion, RiskLevel};
-use crate::util::dir_size;
+use crate::util::dir_size_async;
 
 pub struct CondaCacheAdapter;
 
@@ -45,7 +45,7 @@ impl CacheAdapter for CondaCacheAdapter {
             format!("{home}/miniconda3/pkgs"),
         ] {
             if std::path::Path::new(&path).exists() {
-                total = total.saturating_add(dir_size(&path));
+                total = total.saturating_add(dir_size_async(path.clone()).await);
                 targets.push(path);
             }
         }
