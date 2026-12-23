@@ -58,7 +58,7 @@ PackLens 是一个 Linux 原生 GUI 工具。它把常见软件来源（apt/snap
 ## 系统要求
 
 - Linux 桌面环境（优先面向 GNOME；基于 GTK4 + libadwaita）
-- Rust 工具链：见 `rust-toolchain.toml`（当前为 `1.85`）
+- Rust 工具链：见 `rust-toolchain.toml`（当前为 `1.88`）
 - 系统库（必须）
   - GTK4（建议 `>= 4.12`）
   - libadwaita（建议 `>= 1.4`）

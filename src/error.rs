@@ -22,6 +22,8 @@ pub enum AdapterError {
     CommandFailed { cmd: String, code: i32 },
     #[error("command timed out: {cmd} ({timeout_secs}s)")]
     Timeout { cmd: String, timeout_secs: u64 },
+    #[error("command rejected: {cmd}: {reason}")]
+    CommandRejected { cmd: String, reason: String },
     #[error("parse error: {context}: {detail}")]
     Parse { context: String, detail: String },
     #[error("io error: {0}")]

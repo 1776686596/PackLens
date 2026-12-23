@@ -9,7 +9,7 @@ use crate::i18n::{pick, Language};
 use crate::models::{CleanupSuggestion, RiskLevel};
 use crate::runtime;
 use crate::services::cleanup;
-use crate::subprocess::run_command;
+use crate::subprocess::run_trusted_command;
 
 static SCAN_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -521,7 +521,7 @@ async fn run_selected_cleanups(
         let cmd_bin = parts[0];
         let args = &parts[1..];
 
-        match run_command(cmd_bin, args, 600).await {
+        match run_trusted_command(cmd_bin, args, 600).await {
             Ok(_) => ok += 1,
             Err(e) => {
                 failed += 1;

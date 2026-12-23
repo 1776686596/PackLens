@@ -2111,11 +2111,12 @@ fn show_disk_entry_context_menu(
     popover.popup();
 }
 
-fn open_path_in_file_manager(path: &str) -> Result<(), std::io::Error> {
-    std::process::Command::new("xdg-open")
-        .arg(path)
-        .spawn()
-        .map(|_| ())
+fn open_path_in_file_manager(path: &str) -> Result<(), glib::Error> {
+    let file = gtk::gio::File::for_path(path);
+    gtk::gio::AppInfo::launch_default_for_uri(
+        file.uri().as_str(),
+        None::<&gtk::gio::AppLaunchContext>,
+    )
 }
 
 fn format_size(bytes: u64) -> String {

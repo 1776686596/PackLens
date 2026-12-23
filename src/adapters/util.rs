@@ -1,15 +1,12 @@
 use crate::models::AdapterResult;
-use crate::subprocess::run_command;
 use std::fs;
-use std::process::Command;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub fn command_exists(name: &str) -> bool {
-    Command::new("which")
-        .arg(name)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    resolve_in_path(name).is_some()
 }
 
 pub fn now_timestamp() -> f64 {
@@ -32,14 +29,7 @@ pub fn empty_result<T>(started: Instant, warning: String) -> AdapterResult<T> {
 }
 
 pub async fn resolve_path(binary: &str) -> Option<String> {
-    run_command("which", &[binary], 5).await.ok().and_then(|o| {
-        let p = o.stdout.trim().to_string();
-        if p.is_empty() {
-            None
-        } else {
-            Some(p)
-        }
-    })
+    resolve_in_path(binary).map(|p| p.to_string_lossy().into_owned())
 }
 
 pub fn first_non_empty_line<'a>(stdout: &'a str, stderr: &'a str) -> &'a str {
@@ -96,6 +86,47 @@ pub fn file_size_if_regular(path: &str) -> Option<u64> {
         Some(metadata.len())
     } else {
         None
+    }
+}
+
+fn resolve_in_path(binary: &str) -> Option<PathBuf> {
+    if binary.is_empty()
+        || binary.starts_with('-')
+        || binary.contains('/')
+        || !binary
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(binary);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
     }
 }
 

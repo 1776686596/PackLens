@@ -239,7 +239,7 @@ fn uninstall_hint(
         "pipx" => Some(format!("pipx uninstall {}", key)),
         "steam" => Some(build_steam_uninstall_command(exec_raw)),
         "wine" => Some(build_wine_uninstall_command(exec_raw)),
-        "appimage" => exec_path.map(|p| format!("rm -f '{}'", p.replace('\'', "'\\''"))),
+        "appimage" => exec_path.map(|p| build_manual_uninstall_command(Some(p), desktop_file, key)),
         "manual" => Some(build_manual_uninstall_command(exec_path, desktop_file, key)),
         _ => None,
     }
@@ -313,91 +313,32 @@ fn build_manual_uninstall_command(
     desktop_file: Option<&str>,
     key: &str,
 ) -> String {
-    let mut files = Vec::<String>::new();
-    let mut dirs = Vec::<String>::new();
+    let mut paths = Vec::<String>::new();
 
     if let Some(exec) = exec_path {
         let cleaned = exec.trim();
-        if !cleaned.is_empty() && cleaned != "-" {
-            let p = Path::new(cleaned);
-            if p.is_dir() {
-                dirs.push(cleaned.to_string());
-            } else {
-                files.push(cleaned.to_string());
-            }
+        if !cleaned.is_empty() && cleaned != "-" && !paths.iter().any(|f| f == cleaned) {
+            paths.push(cleaned.to_string());
         }
     }
 
     if let Some(desktop) = desktop_file {
         let cleaned = desktop.trim();
-        if !cleaned.is_empty() && cleaned != "-" && !files.iter().any(|f| f == cleaned) {
-            files.push(cleaned.to_string());
+        if !cleaned.is_empty() && cleaned != "-" && !paths.iter().any(|f| f == cleaned) {
+            paths.push(cleaned.to_string());
         }
     }
 
-    let mut commands = Vec::<String>::new();
-    for file in &files {
-        let quoted = format!("'{}'", shell_quote_single(file));
-        let use_sudo = manual_path_requires_sudo(file);
-        let sudo_prefix = if use_sudo { "sudo " } else { "" };
-        let msg_remove = format!(
-            "'{}'",
-            shell_quote_single(&format!("[manual] remove file: {file}"))
-        );
-        let msg_skip = format!(
-            "'{}'",
-            shell_quote_single(&format!("[manual] skip missing file: {file}"))
-        );
-        commands.push(format!(
-            "if {sudo_prefix}test -e {quoted}; then echo {msg_remove} && {sudo_prefix}ls -ld {quoted} && {sudo_prefix}rm -f {quoted}; else echo {msg_skip}; fi"
-        ));
-    }
-    for dir in &dirs {
-        let quoted = format!("'{}'", shell_quote_single(dir));
-        let use_sudo = manual_path_requires_sudo(dir);
-        let sudo_prefix = if use_sudo { "sudo " } else { "" };
-        let msg_remove = format!(
-            "'{}'",
-            shell_quote_single(&format!("[manual] remove dir: {dir}"))
-        );
-        let msg_skip = format!(
-            "'{}'",
-            shell_quote_single(&format!("[manual] skip missing dir: {dir}"))
-        );
-        commands.push(format!(
-            "if {sudo_prefix}test -d {quoted}; then echo {msg_remove} && {sudo_prefix}ls -ld {quoted} && {sudo_prefix}rm -rf {quoted}; else echo {msg_skip}; fi"
-        ));
-    }
-
-    if commands.is_empty() {
+    if paths.is_empty() {
         format!("manual uninstall (remove executable/app dir): {key}")
     } else {
-        commands.join("; ")
+        let quoted_paths = paths
+            .iter()
+            .map(|path| format!("'{}'", shell_quote_single(path)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("manual uninstall: inspect and remove manually: {quoted_paths}")
     }
-}
-
-fn manual_path_requires_sudo(path: &str) -> bool {
-    let path = path.trim();
-    if !path.starts_with('/') {
-        return false;
-    }
-
-    // 常见用户目录与临时目录通常不需要 sudo。
-    if path.starts_with("/home/") || path.starts_with("/run/user/") {
-        return false;
-    }
-    if path.starts_with("/tmp/") || path.starts_with("/var/tmp/") {
-        return false;
-    }
-
-    // 系统目录一般需要管理员权限删除。
-    let system_prefixes = [
-        "/usr/", "/opt/", "/etc/", "/var/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/snap/",
-        "/srv/", "/root/",
-    ];
-    system_prefixes
-        .iter()
-        .any(|prefix| path.starts_with(prefix))
 }
 
 fn parse_exec_tokens(exec_raw: &str) -> Vec<String> {
@@ -666,9 +607,10 @@ mod tests {
             Some("/home/u/.local/share/applications/foo.desktop"),
         )
         .expect("manual uninstall command");
-        assert!(cmd.contains("[manual] remove file:"));
-        assert!(cmd.contains("sudo ls -ld '/opt/foo/foo'"));
-        assert!(cmd.contains("sudo rm -f '/opt/foo/foo'"));
+        assert!(cmd.contains("manual uninstall"));
+        assert!(cmd.contains("/opt/foo/foo"));
+        assert!(!cmd.contains("rm -f"));
+        assert!(!cmd.contains("rm -rf"));
         assert!(cmd.contains("'/home/u/.local/share/applications/foo.desktop'"));
     }
 

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fs;
 use std::future::Future;
 use std::path::Path;
 
@@ -61,29 +62,21 @@ impl EnvironmentAdapter for NodeEnvAdapter {
                 Ok(h) => h,
                 Err(_) => return Vec::new(),
             };
-            let nvm_script = format!("{home}/.nvm/nvm.sh");
-            if !Path::new(&nvm_script).exists() {
+            let nvm_root = Path::new(&home).join(".nvm");
+            let node_versions_dir = nvm_root.join("versions/node");
+            if !node_versions_dir.exists() {
                 return Vec::new();
             }
 
-            let output = match run_command(
-                "bash",
-                &["-c", "source \"$HOME/.nvm/nvm.sh\" && nvm list"],
-                5,
-            )
-            .await
-            {
-                Ok(o) => o,
-                Err(e) => {
-                    tracing::warn!("nvm list: {e}");
-                    return Vec::new();
-                }
-            };
+            let versions = read_nvm_versions_from_dir(&node_versions_dir, &nvm_root);
+            if versions.is_empty() {
+                return Vec::new();
+            }
 
             vec![VersionManagerInfo {
                 name: "nvm".into(),
-                managed_versions: parse_nvm_versions(&output.stdout),
-                path: nvm_script,
+                managed_versions: versions,
+                path: nvm_root.to_string_lossy().into_owned(),
             }]
         }
     }
@@ -125,31 +118,77 @@ impl EnvironmentAdapter for NodeEnvAdapter {
     }
 }
 
-fn parse_nvm_versions(raw: &str) -> Vec<ManagedVersion> {
-    let mut versions = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.contains('v') {
-            continue;
-        }
+fn read_nvm_versions_from_dir(node_versions_dir: &Path, nvm_root: &Path) -> Vec<ManagedVersion> {
+    let Ok(entries) = fs::read_dir(node_versions_dir) else {
+        return Vec::new();
+    };
+    let names = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_dir() {
+                return None;
+            }
+            entry.file_name().to_str().map(ToString::to_string)
+        })
+        .collect::<Vec<_>>();
+    let name_refs = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let active = nvm_active_version(nvm_root);
+    nvm_versions_from_dirs(node_versions_dir, &name_refs, active.as_deref())
+}
 
-        let active = trimmed.starts_with("->");
-        let candidate = trimmed.trim_start_matches("->").trim();
-        let token = candidate.split_whitespace().next().unwrap_or("");
-        if !token.starts_with('v') {
-            continue;
-        }
-        if !token.as_bytes().get(1).is_some_and(|b| b.is_ascii_digit()) {
-            continue;
-        }
+fn nvm_active_version(nvm_root: &Path) -> Option<String> {
+    let current = nvm_root.join("current");
+    let link = fs::read_link(current).ok()?;
+    link.file_name()
+        .and_then(|v| v.to_str())
+        .filter(|name| is_nvm_version_name(name))
+        .map(ToString::to_string)
+}
 
-        let version = token.to_string();
-        if !versions
-            .iter()
-            .any(|v: &ManagedVersion| v.version == version)
-        {
-            versions.push(ManagedVersion { version, active });
-        }
-    }
+fn nvm_versions_from_dirs(
+    _node_versions_dir: &Path,
+    dir_names: &[&str],
+    active_version: Option<&str>,
+) -> Vec<ManagedVersion> {
+    let mut versions = dir_names
+        .iter()
+        .copied()
+        .filter(|name| is_nvm_version_name(name))
+        .map(|version| ManagedVersion {
+            version: version.to_string(),
+            active: active_version.is_some_and(|active| active == version),
+        })
+        .collect::<Vec<_>>();
+    versions.sort_by(|a, b| a.version.cmp(&b.version));
+    versions.dedup_by(|a, b| a.version == b.version);
     versions
+}
+
+fn is_nvm_version_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('v') else {
+        return false;
+    };
+    rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn nvm_versions_from_dirs_does_not_require_sourcing_shell_script() {
+        let versions = nvm_versions_from_dirs(
+            Path::new("/home/u/.nvm/versions/node"),
+            &["v20.11.1", "v18.19.0", "not-a-version"],
+            Some("v20.11.1"),
+        );
+
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].version, "v18.19.0");
+        assert!(!versions[0].active);
+        assert_eq!(versions[1].version, "v20.11.1");
+        assert!(versions[1].active);
+    }
 }

@@ -31,9 +31,25 @@ pub struct ProcessInfo {
     pub pid: u32,
     pub name: String,
     pub uid: u32,
+    pub start_time_ticks: Option<u64>,
     pub rss_bytes: Option<u64>,
     pub cmdline: Option<String>,
     pub icon_name: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub start_time_ticks: Option<u64>,
+}
+
+impl From<&ProcessInfo> for ProcessIdentity {
+    fn from(info: &ProcessInfo) -> Self {
+        Self {
+            pid: info.pid,
+            start_time_ticks: info.start_time_ticks,
+        }
+    }
 }
 
 pub struct ProcessScanEvent {
@@ -56,6 +72,8 @@ pub enum TerminateError {
     SelfProcess,
     #[error("process not found")]
     NotFound,
+    #[error("process identity changed")]
+    ProcessChanged,
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("system error: {0}")]
@@ -128,6 +146,24 @@ pub fn terminate_process(
     current_uid: u32,
     self_pid: u32,
 ) -> Result<(), TerminateError> {
+    terminate_process_checked(
+        ProcessIdentity {
+            pid,
+            start_time_ticks: None,
+        },
+        signal,
+        current_uid,
+        self_pid,
+    )
+}
+
+pub fn terminate_process_checked(
+    target: ProcessIdentity,
+    signal: TerminateSignal,
+    current_uid: u32,
+    self_pid: u32,
+) -> Result<(), TerminateError> {
+    let pid = target.pid;
     if pid == self_pid {
         return Err(TerminateError::SelfProcess);
     }
@@ -135,6 +171,13 @@ pub fn terminate_process(
     let owner_uid = read_process_uid(pid)?;
     if owner_uid != current_uid {
         return Err(TerminateError::PermissionDenied);
+    }
+
+    if let Some(expected) = target.start_time_ticks {
+        let current = read_process_start_time(pid).ok_or(TerminateError::NotFound)?;
+        if current != expected {
+            return Err(TerminateError::ProcessChanged);
+        }
     }
 
     let sig = match signal {
@@ -230,6 +273,7 @@ fn scan_processes(token: &tokio_util::sync::CancellationToken) -> Vec<ProcessInf
 
         let cmdline = read_cmdline(pid).ok().and_then(normalize_cmdline);
         let exe = read_exe_path(pid);
+        let start_time_ticks = read_process_start_time(pid);
         let icon_name = resolve_process_icon_name(
             pid,
             status.uid,
@@ -244,6 +288,7 @@ fn scan_processes(token: &tokio_util::sync::CancellationToken) -> Vec<ProcessInf
             pid,
             name: status.name,
             uid: status.uid,
+            start_time_ticks,
             rss_bytes: status.rss_bytes,
             cmdline,
             icon_name,
@@ -348,12 +393,28 @@ fn read_process_uid(pid: u32) -> Result<u32, TerminateError> {
     Ok(status.uid)
 }
 
+fn read_process_start_time(pid: u32) -> Option<u64> {
+    fs::read_to_string(proc_stat_path(pid))
+        .ok()
+        .and_then(|raw| parse_proc_stat_start_time(&raw))
+}
+
+fn parse_proc_stat_start_time(contents: &str) -> Option<u64> {
+    let (_, rest) = contents.rsplit_once(") ")?;
+    let fields = rest.split_whitespace().collect::<Vec<_>>();
+    fields.get(19)?.parse::<u64>().ok()
+}
+
 fn proc_status_path(pid: u32) -> PathBuf {
     proc_pid_path(pid).join("status")
 }
 
 fn proc_cmdline_path(pid: u32) -> PathBuf {
     proc_pid_path(pid).join("cmdline")
+}
+
+fn proc_stat_path(pid: u32) -> PathBuf {
+    proc_pid_path(pid).join("stat")
 }
 
 fn proc_pid_path(pid: u32) -> PathBuf {
@@ -943,6 +1004,7 @@ VmRSS:    12345 kB
             pid: 123,
             name: "x".into(),
             uid: 1000,
+            start_time_ticks: Some(42),
             rss_bytes: None,
             cmdline: None,
             icon_name: None,
@@ -950,6 +1012,12 @@ VmRSS:    12345 kB
         assert!(!can_terminate(1000, 123, &info));
         assert!(!can_terminate(1001, 999, &info));
         assert!(can_terminate(1000, 999, &info));
+    }
+
+    #[test]
+    fn parse_proc_stat_start_time_extracts_field_22() {
+        let raw = "12345 (weird name) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654321 22";
+        assert_eq!(parse_proc_stat_start_time(raw), Some(987_654_321));
     }
 
     #[test]

@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use crate::i18n::{pick, Language};
 use crate::runtime;
 use crate::services::process_manager;
-use crate::services::process_manager::{ProcessInfo, TerminateError, TerminateSignal};
+use crate::services::process_manager::{
+    ProcessIdentity, ProcessInfo, TerminateError, TerminateSignal,
+};
 
 static SCAN_SEQ: AtomicU64 = AtomicU64::new(1);
 static PROCESS_STYLE_ONCE: Once = Once::new();
@@ -385,7 +387,7 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
     let selection_state = Rc::new(RefCell::new(HashSet::<u32>::new()));
     let show_all_state = Rc::new(Cell::new(false));
     let pending_signal = Rc::new(Cell::new(TerminateSignal::Term));
-    let pending_targets = Rc::new(RefCell::new(Vec::<u32>::new()));
+    let pending_targets = Rc::new(RefCell::new(Vec::<ProcessIdentity>::new()));
     let render_seq = Rc::new(Cell::new(1_u64));
     let scan_in_progress = Rc::new(Cell::new(false));
     let terminate_in_progress = Rc::new(Cell::new(false));
@@ -655,7 +657,7 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
             // 切回“仅可结束”，减少噪音，便于用户确认即将结束的目标。
             scope_toggle.set_active(false);
 
-            let mut candidates: Vec<(u32, u64)> = processes_state
+            let mut candidates: Vec<(ProcessIdentity, u64)> = processes_state
                 .borrow()
                 .iter()
                 .filter_map(|p| {
@@ -669,12 +671,16 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
                     if is_boost_protected_process(p) {
                         return None;
                     }
-                    Some((p.pid, rss))
+                    Some((ProcessIdentity::from(p), rss))
                 })
                 .collect();
             candidates.sort_by(|a, b| b.1.cmp(&a.1));
 
-            let targets: Vec<u32> = candidates.into_iter().take(6).map(|(pid, _)| pid).collect();
+            let targets: Vec<ProcessIdentity> = candidates
+                .into_iter()
+                .take(6)
+                .map(|(target, _)| target)
+                .collect();
 
             if targets.is_empty() {
                 banner.set_title(pick(
@@ -689,8 +695,8 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
             {
                 let mut selected = selection_state.borrow_mut();
                 selected.clear();
-                for pid in targets.iter().copied() {
-                    selected.insert(pid);
+                for target in targets.iter().copied() {
+                    selected.insert(target.pid);
                 }
             }
 
@@ -763,7 +769,7 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
         let pending_signal = pending_signal.clone();
         let pending_targets = pending_targets.clone();
         move |_| {
-            let targets = selected_pids(&processes_state, &selection_state);
+            let targets = selected_targets(&processes_state, &selection_state);
             if targets.is_empty() {
                 banner.set_title(pick(lang, "未选择任何进程", "Nothing selected"));
                 banner.set_revealed(true);
@@ -785,7 +791,7 @@ pub fn build(token: tokio_util::sync::CancellationToken, lang: Language) -> adw:
         let pending_signal = pending_signal.clone();
         let pending_targets = pending_targets.clone();
         move |_| {
-            let targets = selected_pids(&processes_state, &selection_state);
+            let targets = selected_targets(&processes_state, &selection_state);
             if targets.is_empty() {
                 banner.set_title(pick(lang, "未选择任何进程", "Nothing selected"));
                 banner.set_revealed(true);
@@ -1005,20 +1011,21 @@ enum TerminateEvent {
 
 async fn terminate_selected(
     tx: async_channel::Sender<TerminateEvent>,
-    pids: Vec<u32>,
+    targets: Vec<ProcessIdentity>,
     signal: TerminateSignal,
     current_uid: u32,
     self_pid: u32,
     lang: Language,
 ) {
-    let total = pids.len();
+    let total = targets.len();
     let mut failed = 0usize;
     let mut not_found = 0usize;
     let mut signal_sent: Vec<u32> = Vec::new();
     let mut removed_pids: Vec<u32> = Vec::new();
 
-    for (idx, pid) in pids.iter().copied().enumerate() {
+    for (idx, target) in targets.iter().copied().enumerate() {
         let current = idx + 1;
+        let pid = target.pid;
         let _ = tx
             .send(TerminateEvent::Progress {
                 current,
@@ -1028,7 +1035,7 @@ async fn terminate_selected(
             .await;
 
         let result = tokio::task::spawn_blocking(move || {
-            process_manager::terminate_process(pid, signal, current_uid, self_pid)
+            process_manager::terminate_process_checked(target, signal, current_uid, self_pid)
         })
         .await;
 
@@ -1091,19 +1098,19 @@ async fn terminate_selected(
         .await;
 }
 
-fn selected_pids(
+fn selected_targets(
     processes_state: &Rc<RefCell<Vec<ProcessInfo>>>,
     selection_state: &Rc<RefCell<HashSet<u32>>>,
-) -> Vec<u32> {
+) -> Vec<ProcessIdentity> {
     let selected = selection_state.borrow();
-    let mut pids: Vec<u32> = processes_state
+    let mut targets: Vec<ProcessIdentity> = processes_state
         .borrow()
         .iter()
         .filter(|p| selected.contains(&p.pid))
-        .map(|p| p.pid)
+        .map(ProcessIdentity::from)
         .collect();
-    pids.sort_unstable();
-    pids
+    targets.sort_by_key(|target| target.pid);
+    targets
 }
 
 fn boost_button_sensitive(
@@ -1114,8 +1121,8 @@ fn boost_button_sensitive(
     !scan_in_progress && !terminate_in_progress && process_count > 0
 }
 
-fn confirm_text(pids: &[u32], signal: TerminateSignal, lang: Language) -> String {
-    let count = pids.len();
+fn confirm_text(targets: &[ProcessIdentity], signal: TerminateSignal, lang: Language) -> String {
+    let count = targets.len();
     let sig = match signal {
         TerminateSignal::Term => "SIGTERM",
         TerminateSignal::Kill => "SIGKILL",
@@ -1502,6 +1509,7 @@ mod tests {
             pid: 1,
             name: "Chrome".into(),
             uid: 1000,
+            start_time_ticks: Some(42),
             rss_bytes: Some(123),
             cmdline: Some("/usr/bin/google-chrome --type=renderer".into()),
             icon_name: None,
